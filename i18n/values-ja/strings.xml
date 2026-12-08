@@ -96,4 +96,6 @@
     <string name="d_notify_many">新しいメッセージが %1$d 件あります。</string>
     <string name="d_notify_from_one">%1$s から</string>
     <string name="d_notify_from_many">%2$s から %1$d 件のメッセージ</string>
+    <string name="d_inbox_contact_requests">誰かがつながりを希望しています。</string>
+    <string name="d_import_body">OpenPGP の秘密鍵を貼り付けるか、ファイルから開きます。鍵はこのコンピュータから出ません。パスフレーズで保護されている場合は、保護されたままです。</string>
 </resources>

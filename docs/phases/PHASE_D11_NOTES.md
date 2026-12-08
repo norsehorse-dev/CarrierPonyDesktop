@@ -46,8 +46,8 @@ translated in the sandbox (de, es, fr, it, ja, pt, ru, zh) using the vocabulary 
 Android files already settled per language (koppeln / emparejar / jumeler / associare /
 ペアリング / parear / связаться / 配对 for pairing, Relay / relé / relais / relay / リレー /
 retransmissor / ретранслятор / 中继 for the relay). A missing key in a locale file still falls
-back to English, never to the key. Kevin's own testers (Mike for RU, fhyq for ZH) are the
-review step; the wording is a first pass.
+back to English, never to the key. Native-speaker review by testers is the next step; the
+wording is a first pass.
 
 `I18nTest` scans `src/main/kotlin` for every key the UI asks for and fails if any layer lacks it;
 checks each locale file parses; checks placeholder parity against English in every language and

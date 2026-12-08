@@ -96,4 +96,6 @@
     <string name="d_notify_many">Tienes %1$d mensajes nuevos.</string>
     <string name="d_notify_from_one">De %1$s</string>
     <string name="d_notify_from_many">%1$d mensajes de %2$s</string>
+    <string name="d_inbox_contact_requests">Alguien quiere conectar contigo.</string>
+    <string name="d_import_body">Pega una clave privada OpenPGP o ábrela desde un archivo. La clave se queda en este equipo. Si está protegida con frase de contraseña, sigue protegida.</string>
 </resources>

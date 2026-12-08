@@ -2,7 +2,8 @@
 // CarrierPony Desktop. D11: every modal in the app, on BrandDialog. Pairing (invite with QR and
 // paste), picking a contact for a new message, new group and channel, joining a channel, members,
 // safety number, nickname, the generic confirm, adding an account, exporting a backup, and the
-// legal texts.
+// legal texts. From the phones' 4.0: adding a contact by public key, reviewing contact requests,
+// the disappearing timer, and importing a key as an account.
 
 package com.carrierpony.desktop
 
@@ -33,6 +34,7 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -55,10 +57,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.carrierpony.app.crypto.Fingerprint
 import com.carrierpony.app.messaging.ChatGroup
+import com.carrierpony.app.messaging.ChatStore
 import com.carrierpony.app.messaging.Contact
+import com.carrierpony.app.messaging.ContactRequest
 import com.carrierpony.app.pairing.ChannelInvite
 import com.carrierpony.app.pairing.Invite
 import com.carrierpony.app.pairing.SafetyNumber
+import com.carrierpony.core.CPContactKey
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
@@ -243,9 +248,13 @@ fun MembersDialog(session: DesktopSession, group: ChatGroup, onClose: () -> Unit
                     val chosen = notYet.filter { it.fingerprint in adding }
                     adding = emptySet()
                     ui.launch {
-                        withContext(Dispatchers.Default) {
-                            if (group.isChannel) session.store.addSubscribers(chosen, group.groupID) else session.store.addMembers(chosen, group.groupID)
+                        // A group that would include a v6 identity needs every member on 4.0;
+                        // the store names who has to update and changes nothing.
+                        val blocked = withContext(Dispatchers.Default) {
+                            if (group.isChannel) { session.store.addSubscribers(chosen, group.groupID); emptyList<String>() }
+                            else session.store.addMembers(chosen, group.groupID)
                         }
+                        status = if (blocked.isEmpty()) null else tr("group_needs_update_body", blocked.joinToString(", "))
                     }
                 }) { Text(tr("group_add")) }
             }
@@ -270,6 +279,7 @@ fun NewGroupDialog(session: DesktopSession, isChannel: Boolean, contacts: List<C
     var name by remember { mutableStateOf("") }
     var chosen by remember { mutableStateOf<Set<Fingerprint>>(emptySet()) }
     var busy by remember { mutableStateOf(false) }
+    var needsUpdate by remember { mutableStateOf<String?>(null) }
     BrandDialog(
         onDismissRequest = onClose,
         title = if (isChannel) tr("channel_new") else tr("group_new"),
@@ -278,10 +288,12 @@ fun NewGroupDialog(session: DesktopSession, isChannel: Boolean, contacts: List<C
                 busy = true
                 val members = contacts.filter { it.fingerprint in chosen }
                 ui.launch {
-                    withContext(Dispatchers.Default) {
-                        if (isChannel) session.store.createChannel(name.trim(), members) else session.store.createGroup(name.trim(), members)
+                    val blocked = withContext(Dispatchers.Default) {
+                        if (isChannel) { session.store.createChannel(name.trim(), members); emptyList<String>() }
+                        else session.store.createGroup(name.trim(), members)
                     }
-                    onClose()
+                    if (blocked.isEmpty()) onClose()
+                    else { needsUpdate = tr("group_needs_update_body", blocked.joinToString(", ")); busy = false }
                 }
             }) { Text(tr("group_create")) }
         },
@@ -299,6 +311,7 @@ fun NewGroupDialog(session: DesktopSession, isChannel: Boolean, contacts: List<C
                     }
                 }
             }
+            needsUpdate?.let { StatusStrip(it, error = true) }
         }
     }
 }
@@ -316,6 +329,7 @@ fun JoinChannelDialog(session: DesktopSession, onClose: () -> Unit) {
             BrandButton(enabled = !busy && pasted.isNotBlank(), onClick = {
                 val invite = ChannelInvite.decode(pasted.trim())
                 if (invite == null) { status = tr("channel_subscribe_bad") }
+                else if (session.store.channelOwnerNeedsUpdate(invite)) { status = tr("channel_needs_update") }
                 else {
                     busy = true
                     ui.launch {
@@ -398,6 +412,8 @@ fun AddContactDialog(session: DesktopSession, onClose: () -> Unit, onPaired: (Co
                         try {
                             val contact = withContext(Dispatchers.Default) { session.pairing.acceptInvite(pasted.trim()) }
                             onPaired(contact); onClose()
+                        } catch (e: PairingException.PeerNeedsUpdate) {
+                            status = tr("pair_peer_needs_update")
                         } catch (e: Exception) {
                             status = e.message ?: tr("pair_couldnt_pair_invite")
                         }
@@ -408,6 +424,7 @@ fun AddContactDialog(session: DesktopSession, onClose: () -> Unit, onPaired: (Co
                 val code = shown.encoded()
                 HelpText(tr("pair_waiting_accept"))
                 HelpText(tr("d_pair_waiting_body"))
+                if (session.identity.fingerprint.isV6) HelpText(tr("pair_needs_4_0_note"))
                 Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { QrCode(code) }
                 SelectionContainer { Text(code, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall) }
                 OutlinedButton(onClick = { copyToClipboard(code); status = tr("common_copied") }) { Text(tr("pair_share_invite")) }
@@ -435,14 +452,266 @@ fun QrCode(text: String) {
     }
 }
 
+// Adding by public key, and contact requests
+
+/** A key file of any sensible size, or null with nothing chosen. Reading is capped just past
+ *  what CPContactKey accepts, so a wrong pick of a huge file costs nothing. */
+private fun pickKeyFile(title: String): Pair<String, ByteArray?>? {
+    val dialog = FileDialog(null as Frame?, title, FileDialog.LOAD)
+    dialog.isVisible = true
+    val dir = dialog.directory ?: return null
+    val name = dialog.file ?: return null
+    val bytes = try {
+        val file = java.io.File(dir, name)
+        if (file.length() > CPContactKey.MAX_INPUT_BYTES) null else file.readBytes()
+    } catch (e: Exception) {
+        null
+    }
+    return name to bytes
+}
+
+private fun saveTextFile(title: String, suggestedName: String, text: String): String? {
+    val dialog = FileDialog(null as Frame?, title, FileDialog.SAVE)
+    dialog.file = suggestedName
+    dialog.isVisible = true
+    val dir = dialog.directory ?: return null
+    val name = dialog.file ?: return null
+    return try {
+        java.nio.file.Files.write(java.nio.file.Paths.get(dir, name), text.toByteArray(Charsets.UTF_8))
+        tr("d_files_saved", java.nio.file.Paths.get(dir).fileName.toString(), name)
+    } catch (e: Exception) {
+        tr("backup_save_failed")
+    }
+}
+
+/** Copy this account's public key, or save it as a file named after the key. */
+@Composable
+fun OwnKeyButtons(fingerprint: Fingerprint, armoredPublicKey: String, onStatus: (String) -> Unit) {
+    Row(horizontalArrangement = Arrangement.spacedBy(Spacing.Small)) {
+        OutlinedButton(onClick = { copyToClipboard(armoredPublicKey); onStatus(tr("common_copied")) }) { Text(tr("pair_copy_key")) }
+        OutlinedButton(onClick = {
+            saveTextFile(tr("pair_share_key"), "carrierpony-" + fingerprint.hex.takeLast(8).uppercase() + ".asc", armoredPublicKey)?.let(onStatus)
+        }) { Text(tr("d_backup_save_file")) }
+    }
+}
+
+/** Add a contact from their public key, pasted or opened from a file. They get a contact
+ *  request; the contact is unverified until the safety number is compared. */
+@Composable
+fun AddByKeyDialog(session: DesktopSession, onClose: () -> Unit, onAdded: (Contact) -> Unit) {
+    val ui = rememberCoroutineScope()
+    var pasted by remember { mutableStateOf("") }
+    var file by remember { mutableStateOf<Pair<String, ByteArray>?>(null) }
+    var status by remember { mutableStateOf<String?>(null) }
+    var failed by remember { mutableStateOf(false) }
+    var sent by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+
+    fun report(result: AddByKeyResult) {
+        failed = result !is AddByKeyResult.Added
+        status = when (result) {
+            is AddByKeyResult.Added -> { sent = true; onAdded(result.contact); tr("pair_sub_request_sent") }
+            is AddByKeyResult.AlreadyContact -> tr("pair_key_err_already", result.contact.displayName ?: UiFormat.shortFingerprint(result.contact.fingerprint))
+            AddByKeyResult.OwnKey -> tr("pair_key_err_own")
+            AddByKeyResult.SecretKey -> tr("pair_key_err_secret")
+            AddByKeyResult.NotAKey -> tr("pair_key_err_not_key")
+            AddByKeyResult.Unsupported -> tr("pair_key_err_unsupported")
+            AddByKeyResult.NotOnRelay -> tr("pair_key_err_not_on_relay")
+            AddByKeyResult.CouldNotSend -> tr("pair_key_err_send")
+        }
+    }
+
+    BrandDialog(
+        onDismissRequest = onClose,
+        title = tr("pair_add_by_key_title"),
+        confirmButton = {
+            if (sent) {
+                TextButton(onClick = onClose) { Text(tr("common_done")) }
+            } else {
+                BrandButton(enabled = !busy && (file != null || pasted.isNotBlank()), onClick = {
+                    busy = true; status = null
+                    val input = file?.second ?: pasted.trim().toByteArray(Charsets.UTF_8)
+                    ui.launch {
+                        report(withContext(Dispatchers.Default) { session.pairing.addContactByKey(input) })
+                        busy = false
+                    }
+                }) { Text(tr("pair_key_add")) }
+            }
+        },
+        dismissButton = { if (!sent) TextButton(onClick = onClose) { Text(tr("common_cancel")) } }
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(Spacing.Small), modifier = Modifier.widthIn(min = 420.dp).verticalScroll(rememberScrollState())) {
+            if (!sent) {
+                HelpText(tr("pair_key_intro"))
+                val loaded = file
+                if (loaded == null) {
+                    OutlinedTextField(
+                        pasted, { pasted = it; status = null },
+                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        modifier = Modifier.fillMaxWidth().height(160.dp)
+                    )
+                    OutlinedButton(onClick = {
+                        val picked = pickKeyFile(tr("pair_key_open_file"))
+                        if (picked != null) {
+                            val bytes = picked.second
+                            if (bytes == null) { status = tr("pair_key_err_file"); failed = true }
+                            else { file = picked.first to bytes; status = null }
+                        }
+                    }) { Text(tr("pair_key_open_file")) }
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(loaded.first, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { file = null; status = null }) { Text(tr("common_remove")) }
+                    }
+                }
+                if (session.identity.fingerprint.isV6) HelpText(tr("pair_key_needs_4_0_note"))
+                HairlineRule(Modifier.padding(vertical = Spacing.Tight))
+                OwnKeyButtons(session.identity.fingerprint, session.identity.armoredPublicKey) { status = it; failed = false }
+            }
+            status?.let { StatusStrip(it, error = failed) }
+        }
+    }
+}
+
+/** The people who added this account by its public key and are waiting to be added back. */
+@Composable
+fun ContactRequestsDialog(session: DesktopSession, onClose: () -> Unit, onAccepted: (Contact) -> Unit) {
+    val ui = rememberCoroutineScope()
+    val requests by session.contactRequests.requestsFlow.collectAsState()
+    var status by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+
+    // The last request was answered: nothing left to show.
+    LaunchedEffect(requests.isEmpty()) { if (requests.isEmpty() && status == null) onClose() }
+
+    BrandDialog(
+        onDismissRequest = onClose,
+        title = tr("pair_requests_header"),
+        confirmButton = { TextButton(onClick = onClose) { Text(tr("common_close")) } }
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(Spacing.Small), modifier = Modifier.widthIn(min = 420.dp)) {
+            HelpText(tr("pair_request_explain"))
+            LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
+                items(requests, key = { it.id }) { request ->
+                    val tail = UiFormat.shortFingerprint(request.fingerprint)
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(vertical = Spacing.Small)) {
+                        Avatar(request.name, 34.dp)
+                        Spacer(Modifier.width(Spacing.Medium))
+                        Column(Modifier.weight(1f)) {
+                            Text(tr("pair_request_wants", request.name ?: tail), style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            HelpText(tr("pair_request_fingerprint", tail))
+                        }
+                        TextButton(enabled = !busy, onClick = { session.pairing.declineContactRequest(request) }) { Text(tr("pair_request_decline")) }
+                        OutlinedButton(enabled = !busy, onClick = {
+                            busy = true; status = null
+                            ui.launch {
+                                try {
+                                    onAccepted(withContext(Dispatchers.Default) { session.pairing.acceptContactRequest(request) })
+                                } catch (e: PairingException.PeerNeedsUpdate) {
+                                    status = tr("pair_peer_needs_update")
+                                } catch (e: Exception) {
+                                    status = tr("pair_couldnt_pair")
+                                }
+                                busy = false
+                            }
+                        }) { Text(tr("pair_request_accept")) }
+                    }
+                    HairlineRule()
+                }
+            }
+            status?.let { StatusStrip(it, error = true) }
+        }
+    }
+}
+
+// Disappearing messages
+
+/** Off or one of the store's presets. The whole row is the click target, and a choice applies
+ *  at once: it syncs to this account's other devices and to the other person. */
+@Composable
+fun DisappearingDialog(session: DesktopSession, contact: Contact, current: Long?, onClose: () -> Unit) {
+    val ui = rememberCoroutineScope()
+    val choices: List<Long?> = listOf<Long?>(null) + ChatStore.DISAPPEARING_PRESETS
+    BrandDialog(
+        onDismissRequest = onClose,
+        title = tr("chat_disappearing_title"),
+        confirmButton = { TextButton(onClick = onClose) { Text(tr("common_close")) } }
+    ) {
+        Column(modifier = Modifier.widthIn(min = 360.dp)) {
+            HelpText(tr("chat_disappearing_body"))
+            Spacer(Modifier.height(Spacing.Small))
+            for (ttl in choices) {
+                val pick = {
+                    ui.launch { withContext(Dispatchers.Default) { session.store.setDisappearingTimer(contact.fingerprint, ttl) } }
+                    onClose()
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(Radius.Small)).clickable { pick() }
+                ) {
+                    RadioButton(selected = ttl == current, onClick = { pick() })
+                    Text(timerLabel(ttl))
+                }
+            }
+        }
+    }
+}
+
 // Accounts
+
+/** An OpenPGP private key the person already has, as an account: pasted or opened from a file.
+ *  Used on first run, from the switcher's add dialog and from Settings. */
+@Composable
+fun ImportKeyFields(controller: AppController, armored: String, onArmored: (String) -> Unit, passphrase: String, onPassphrase: (String) -> Unit) {
+    val needsPassphrase = remember(armored) { if (armored.isBlank()) null else controller.keyNeedsPassphrase(armored) }
+    HelpText(tr("d_import_body"))
+    OutlinedTextField(
+        armored, onArmored,
+        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+        modifier = Modifier.fillMaxWidth().height(140.dp)
+    )
+    OutlinedButton(onClick = {
+        val picked = pickKeyFile(tr("import_from_file"))
+        val bytes = picked?.second
+        if (bytes != null) onArmored(String(bytes, Charsets.UTF_8))
+    }) { Text(tr("import_from_file")) }
+    if (needsPassphrase == true) {
+        SecretField(passphrase, onPassphrase, tr("import_key_passphrase"), onEnter = {})
+    }
+}
+
+@Composable
+fun ImportKeyDialog(controller: AppController, onClose: () -> Unit) {
+    val ui = rememberCoroutineScope()
+    val error by controller.error.collectAsState()
+    var armored by remember { mutableStateOf("") }
+    var passphrase by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { controller.clearError() }
+    BrandDialog(
+        onDismissRequest = onClose,
+        title = tr("import_title"),
+        confirmButton = {
+            BrandButton(enabled = !busy && armored.isNotBlank(), onClick = {
+                busy = true
+                ui.launch { if (controller.importKey(armored, passphrase)) onClose() else busy = false }
+            }) { Text(tr("import_button")) }
+        },
+        dismissButton = { TextButton(onClick = onClose) { Text(tr("common_cancel")) } }
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(Spacing.Small), modifier = Modifier.widthIn(min = 420.dp)) {
+            ImportKeyFields(controller, armored, { armored = it; controller.clearError() }, passphrase, { passphrase = it })
+            ErrorText(error)
+        }
+    }
+}
 
 /** A new identity, or one restored from a backup. Used from the switcher and from Settings. */
 @Composable
-fun AddAccountDialog(controller: AppController, onClose: () -> Unit) {
+fun AddAccountDialog(controller: AppController, onClose: () -> Unit, startFromBackup: Boolean = false) {
     val ui = rememberCoroutineScope()
     val error by controller.error.collectAsState()
-    var fromBackup by remember { mutableStateOf(false) }
+    var fromBackup by remember { mutableStateOf(startFromBackup) }
     var name by remember { mutableStateOf("") }
     var blob by remember { mutableStateOf("") }
     var backupPassphrase by remember { mutableStateOf("") }

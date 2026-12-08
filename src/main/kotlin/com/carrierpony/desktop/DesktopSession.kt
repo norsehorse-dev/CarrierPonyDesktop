@@ -2,7 +2,8 @@
 // CarrierPony Desktop. One unlocked account's messaging stack: the vendored crypto engine,
 // RelayClient, ContactStore and ChatStore, wired to the desktop key stores. It is the slice of
 // Android's AppModel.buildStack() that matters on a desktop, without the Context plumbing, push,
-// SMS, Nostr or WAN-direct. The GUI (D4) and the CLI verbs (D10) both sit on top of this class,
+// SMS, Nostr or WAN-direct. Wired as the phones' 4.0 stack is: caps, contact requests, the
+// waiting-for-pairing mark, and signer lookup for identities that sign with a subkey. The GUI (D4) and the CLI verbs (D10) both sit on top of this class,
 // so neither carries any protocol logic of its own.
 //
 // Everything it writes is sealed: secrets through SecureKV, state files through the AtRest codec.
@@ -18,6 +19,7 @@ import com.carrierpony.app.crypto.PublicKey
 import com.carrierpony.app.identity.Identity
 import com.carrierpony.app.identity.PassphraseVault
 import com.carrierpony.app.messaging.ChatStore
+import com.carrierpony.app.messaging.ContactRequestStore
 import com.carrierpony.app.messaging.ContactStore
 import com.carrierpony.app.messaging.GroupKeyStore
 import com.carrierpony.app.messaging.LanDirectTransport
@@ -54,12 +56,17 @@ class DesktopSession(
 
     val contacts = ContactStore(dir.toFile()).apply { activate(identity.fingerprint.hex) }
 
+    /** Requests from people who added this identity by its public key. */
+    val contactRequests = ContactRequestStore(dir.toFile()).apply { activate(identity.fingerprint.hex) }
+
     private val crypto = PonyCryptoEngine(
         fingerprint = identity.fingerprint,
         secretKey = identity.secretKey,
         armored = identity.armoredPublicKey,
         // Only an imported, passphrase-protected key has an entry; a generated identity reads null.
         passphrase = { if (identity.protected) passphrases.read(identity.fingerprint.hex) else null },
+        // An imported identity can sign with a subkey; this is where the engine looks one up.
+        signerKeys = { contacts.contacts.map { it.publicKey } + PublicKey(identity.fingerprint, identity.armoredPublicKey) },
         publicKeyResolver = { fingerprint: Fingerprint ->
             // Our own key verifies self-copies from our other devices; otherwise a contact.
             if (fingerprint == identity.fingerprint) PublicKey(identity.fingerprint, identity.armoredPublicKey)
@@ -75,13 +82,18 @@ class DesktopSession(
         crypto = crypto,
         contacts = { contacts.contacts },
         updatePeerName = { fingerprint, name -> contacts.setName(fingerprint, name) },
+        updatePeerCaps = { fingerprint, caps -> contacts.setCaps(fingerprint, caps) },
         addContact = { contact -> contacts.add(contact) },
         storageDir = dir.toFile(),
         scope = scope,
         groupKeys = GroupKeyStore(storage.kv(DesktopStorage.GROUP_KEYS)),
         sealedKeys = SealedKeyStore(storage.kv(DesktopStorage.SEALED), identity.fingerprint.hex),
         // Finish accepted pairing offers before each inbox pass, as AppModel does.
-        pairingSweep = { pairing.sweep() },
+        // Each contact is told once what this app supports, on the same pass.
+        pairingSweep = { pairing.announceCapsIfNeeded(); pairing.sweep() },
+        pairComplete = { token, pubkey -> pairing.completeFromPeer(token, pubkey) },
+        contactRequest = { fingerprint, armored, name, caps -> pairing.keepContactRequest(fingerprint, armored, name, caps) },
+        peerSeen = { fingerprint -> pairing.peerSeen(fingerprint) },
         lanTransport = LanDirectTransport(lanDiscovery),
         lanSkipRelay = { AppConfig.lanDirectSkipRelay() },
         deviceLabel = "desktop"
@@ -105,7 +117,9 @@ class DesktopSession(
         contacts = contacts,
         store = { store },
         prefs = prefs,
-        profileName = profileName
+        profileName = profileName,
+        scope = scope,
+        requests = contactRequests
     )
 
     /** Register with the relay, drain the inbox once, then keep polling on [scope]. */
@@ -115,6 +129,8 @@ class DesktopSession(
     }
 
     fun stop() {
+        // Unsent text is on disk before the session goes away (lock, account switch, quit).
+        store.saveDraftsNow()
         store.stop()
         lanDiscovery.stop()
     }

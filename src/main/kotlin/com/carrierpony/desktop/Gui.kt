@@ -336,12 +336,22 @@ private fun UnlockScreen(controller: AppController, error: String?) {
 private fun IdentityScreen(controller: AppController, error: String?) {
     val ui = rememberCoroutineScope()
     var restoring by remember { mutableStateOf(false) }
+    var importing by remember { mutableStateOf(false) }
     var name by remember { mutableStateOf("") }
     var blob by remember { mutableStateOf("") }
     var backupPassphrase by remember { mutableStateOf("") }
+    var armoredKey by remember { mutableStateOf("") }
+    var keyPassphrase by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     Gate(tr("onb_setup_title")) {
-        if (!restoring) {
+        if (importing) {
+            ImportKeyFields(controller, armoredKey, { armoredKey = it; controller.clearError() }, keyPassphrase, { keyPassphrase = it })
+            ErrorText(error)
+            BrandButton(onClick = { busy = true; ui.launch { controller.importKey(armoredKey, keyPassphrase); busy = false } }, enabled = !busy && armoredKey.isNotBlank(), modifier = Modifier.fillMaxWidth()) {
+                Text(if (busy) tr("d_working") else tr("import_button"))
+            }
+            TextButton(onClick = { controller.clearError(); importing = false }) { Text(tr("d_identity_create_instead")) }
+        } else if (!restoring) {
             HelpText(tr("d_identity_body"))
             OutlinedTextField(name, { name = it }, label = { Text(tr("onb_name_optional")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
             ErrorText(error)
@@ -349,6 +359,7 @@ private fun IdentityScreen(controller: AppController, error: String?) {
                 Text(if (busy) tr("d_working") else tr("onb_create"))
             }
             TextButton(onClick = { controller.clearError(); restoring = true }) { Text(tr("onb_restore")) }
+            TextButton(onClick = { controller.clearError(); importing = true }) { Text(tr("settings_import_key")) }
         } else {
             HelpText(tr("restore_body"))
             HelpText(tr("d_restore_one_device"))

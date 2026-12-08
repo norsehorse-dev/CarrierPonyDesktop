@@ -34,6 +34,8 @@ class DesktopAccountsTest {
         assertTrue(accounts.list().isEmpty())
         val first = accounts.create("First")
         val second = accounts.create("Second")
+        // From 4.0 a new identity is OpenPGP v6, which has a 64-character fingerprint.
+        assertTrue(first.fingerprint.isV6 && second.fingerprint.isV6)
         assertEquals(listOf("First", "Second"), accounts.list().map { it.name })
         assertEquals(second, accounts.selected())
         accounts.select(first.fingerprint.hex)

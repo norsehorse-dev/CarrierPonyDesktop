@@ -16,7 +16,7 @@ object AppVersion {
      * installer's version and, on macOS, CFBundleShortVersionString. VersionDriftTest enforces
      * the agreement.
      */
-    const val VERSION = "1.0.0"
+    const val VERSION = "1.1.0"
 }
 
 object Config {

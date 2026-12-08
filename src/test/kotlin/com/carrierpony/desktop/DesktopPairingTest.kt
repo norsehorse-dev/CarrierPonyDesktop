@@ -3,7 +3,9 @@
 
 package com.carrierpony.desktop
 
+import com.carrierpony.app.crypto.Fingerprint
 import com.carrierpony.app.messaging.TrustLevel
+import com.carrierpony.core.CPIdentityGenerator
 import com.carrierpony.app.pairing.Invite
 import com.carrierpony.app.net.LanDiscovery
 import com.carrierpony.app.net.LanMdns
@@ -17,6 +19,7 @@ import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -134,6 +137,133 @@ class DesktopPairingTest {
                 relay.swapKey = mallory.session.identity.armoredPublicKey
                 assertFailsWith<PairingException.KeyMismatch> { bob.session.pairing.acceptInvite(invite) }
                 assertTrue(bob.session.contacts.contacts.isEmpty(), "a refused pairing must add nothing")
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun aV6IdentityRefusesAnInviteFromAnAppThatCannotHoldItAndLeavesTheTokenUnused(): Unit = runBlocking {
+        FakeRelay().use { relay ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val bob = peer("Bob", relay, scope, "b".repeat(32))
+                bob.session.start(3600)
+                assertTrue(bob.session.identity.fingerprint.isV6)
+                // What an app from before 4.0 hands out: a v4 fingerprint and no caps.
+                val old = Invite.create(token = "ab".repeat(16), fingerprint = Fingerprint.from("A".repeat(40))!!, name = "Old").copy(c = null)
+                assertFailsWith<PairingException.PeerNeedsUpdate> { bob.session.pairing.acceptInvite(Invite.decode(old.encoded())!!) }
+                assertTrue(relay.requestLog.none { it == "/v1/pair/accept" }, "the relay must not be asked, so the token stays usable")
+                assertTrue(bob.session.contacts.contacts.isEmpty())
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun invitesCarryCapsAndTheAccepterKeepsThem(): Unit = runBlocking {
+        FakeRelay().use { relay ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val alice = peer("Alice", relay, scope, "a".repeat(32))
+                val bob = peer("Bob", relay, scope, "b".repeat(32))
+                alice.session.start(3600); bob.session.start(3600)
+                val (invite, _) = alice.session.pairing.createInvite()
+                assertEquals(listOf("v6"), Invite.decode(invite.encoded())!!.c)
+                val added = bob.session.pairing.acceptInvite(invite.encoded())
+                assertEquals(listOf("v6"), bob.session.contacts.contact(added.fingerprint)?.caps)
+                // Bob accepted Alice's invite, so he waits for her side until an envelope of hers opens.
+                assertTrue(added.fingerprint.hex in bob.session.pairing.awaitingPeers.value)
+                alice.session.pairing.sweep(force = true)
+                bob.session.store.refresh()
+                assertTrue(bob.session.pairing.awaitingPeers.value.isEmpty(), "her caps and profile arrived")
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun addingByPublicKeySendsARequestAndAcceptingItMakesTheTwoContacts(): Unit = runBlocking {
+        FakeRelay().use { relay ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val alice = peer("Alice", relay, scope, "a".repeat(32))
+                val bob = peer("Bob", relay, scope, "b".repeat(32))
+                alice.session.start(3600); bob.session.start(3600)
+
+                val result = alice.session.pairing.addContactByKey(bob.session.identity.armoredPublicKey.toByteArray())
+                val added = assertIs<AddByKeyResult.Added>(result).contact
+                assertEquals(bob.session.identity.fingerprint, added.fingerprint)
+                assertEquals(TrustLevel.UNVERIFIED, added.trust)
+                assertTrue(added.fingerprint.hex in alice.session.pairing.awaitingPeers.value)
+
+                // Nothing is added on Bob's side until he accepts.
+                bob.session.store.refresh()
+                assertTrue(bob.session.contacts.contacts.isEmpty())
+                val request = bob.session.contactRequests.requests.single()
+                assertEquals(alice.session.identity.fingerprint, request.fingerprint)
+                assertEquals("Alice", request.name)
+
+                val accepted = bob.session.pairing.acceptContactRequest(request)
+                assertEquals(TrustLevel.UNVERIFIED, accepted.trust)
+                assertTrue(bob.session.contactRequests.requests.isEmpty())
+
+                alice.session.store.refresh()
+                assertTrue(alice.session.pairing.awaitingPeers.value.isEmpty(), "an envelope from Bob opened")
+                bob.session.store.send(text = "added by key", to = accepted)
+                alice.session.store.refresh()
+                assertTrue("added by key" in texts(alice.session))
+
+                // Asking again changes nothing.
+                assertIs<AddByKeyResult.AlreadyContact>(alice.session.pairing.addContactByKey(bob.session.identity.armoredPublicKey.toByteArray()))
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun aDeclinedRequestIsDroppedAndSoIsTheNextOneFromThatPerson(): Unit = runBlocking {
+        FakeRelay().use { relay ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val alice = peer("Alice", relay, scope, "a".repeat(32))
+                val bob = peer("Bob", relay, scope, "b".repeat(32))
+                alice.session.start(3600); bob.session.start(3600)
+                alice.session.pairing.addContactByKey(bob.session.identity.armoredPublicKey.toByteArray())
+                bob.session.store.refresh()
+                bob.session.pairing.declineContactRequest(bob.session.contactRequests.requests.single())
+                assertTrue(bob.session.contactRequests.requests.isEmpty())
+                assertTrue(bob.session.contactRequests.isDeclined(alice.session.identity.fingerprint))
+                assertTrue(bob.session.contacts.contacts.isEmpty())
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun keysThatCannotBecomeAContactSayWhy(): Unit = runBlocking {
+        FakeRelay().use { relay ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val alice = peer("Alice", relay, scope, "a".repeat(32))
+                alice.session.start(3600)
+                val pairing = alice.session.pairing
+                assertIs<AddByKeyResult.OwnKey>(pairing.addContactByKey(alice.session.identity.armoredPublicKey.toByteArray()))
+                assertIs<AddByKeyResult.NotAKey>(pairing.addContactByKey("hello there".toByteArray()))
+                assertIs<AddByKeyResult.SecretKey>(pairing.addContactByKey("-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nAAAA\n-----END PGP PRIVATE KEY BLOCK-----\n".toByteArray()))
+
+                // A real key whose owner has no account on this relay: the request is refused,
+                // and nothing is kept.
+                relay.strictRecipients = true
+                val stranger = CPIdentityGenerator.generateV6Identity("Stranger", "stranger@carrierpony.com")
+                assertIs<AddByKeyResult.NotOnRelay>(pairing.addContactByKey(stranger.armoredPublicKey.toByteArray()))
+                assertTrue(alice.session.contacts.contacts.isEmpty())
+                assertTrue(pairing.awaitingPeers.value.isEmpty())
             } finally {
                 scope.cancel()
             }

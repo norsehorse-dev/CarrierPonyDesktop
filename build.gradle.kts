@@ -93,7 +93,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Deb, TargetFormat.Msi)
             packageName = "CarrierPony"
-            packageVersion = "1.0.0"
+            packageVersion = "1.1.0"
             description = "Private OpenPGP messenger and file transfer for the desktop"
             vendor = "NorseHorse"
             copyright = "Copyright 2026 Kevin Stewart"

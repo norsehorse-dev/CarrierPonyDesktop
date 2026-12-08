@@ -8,6 +8,8 @@ package com.carrierpony.desktop
 
 import com.carrierpony.app.AppConfig
 import com.carrierpony.app.identity.BackupException
+import com.carrierpony.app.identity.KeyImport
+import com.carrierpony.app.identity.KeyImportException
 import com.carrierpony.app.messaging.ChatMessage
 import com.carrierpony.app.messaging.MessageDirection
 import com.carrierpony.app.net.JmDnsLanMdns
@@ -122,9 +124,41 @@ class AppController(
         return true
     }
 
+    /** Whether [armored] is a private key that needs its passphrase. Null when it is not a key
+     *  this app can read at all, so the screen can hold the passphrase field back until it is. */
+    fun keyNeedsPassphrase(armored: String): Boolean? = try {
+        KeyImport.inspect(armored).needsPassphrase
+    } catch (e: Exception) {
+        null
+    }
+
+    /** Use an OpenPGP private key the person already has as an identity: v4 Ed25519 with a
+     *  Curve25519 subkey, or v6 Ed25519 with an ML-KEM-768 + X25519 subkey. Works on first run
+     *  and as a further account; either way the imported account becomes the active one. A
+     *  passphrase-protected key stays protected, and its passphrase goes into the vault. */
+    suspend fun importKey(armored: String, keyPassphrase: String?): Boolean {
+        val a = accounts ?: return false
+        val identity = try {
+            withContext(Dispatchers.Default) { a.importKey(armored.trim(), keyPassphrase?.takeIf { it.isNotEmpty() }) }
+        } catch (e: KeyImportException) {
+            _error.value = e.message; return false
+        } catch (e: Exception) {
+            _error.value = tr("import_failed"); return false
+        }
+        _error.value = null
+        stopSession()
+        ready(a, identity.fingerprint.hex)
+        return true
+    }
+
     /** Stop the session, drop the key from memory, and show the unlock screen. */
     fun lock() {
         stopSession()
+        // The core keeps an unlocked private key in memory between messages so a protected,
+        // imported identity does not rerun its passphrase derivation every few seconds. A lock
+        // drops them, as on the phones.
+        com.carrierpony.core.CPMessenger.forgetUnlocked()
+        com.carrierpony.core.CPCompositeKeys.forgetUnlocked()
         vault.lock()
         accounts = null
         _stage.value = Stage.Locked

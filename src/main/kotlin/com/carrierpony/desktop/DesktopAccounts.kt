@@ -15,6 +15,7 @@ import com.carrierpony.app.identity.IdentityBackup
 import com.carrierpony.app.identity.IdentityStore
 import com.carrierpony.app.identity.KeyImport
 import com.carrierpony.app.identity.PassphraseVault
+import com.carrierpony.app.messaging.ContactRequestStore
 import com.carrierpony.app.messaging.ContactStore
 import com.carrierpony.app.messaging.GroupKeyStore
 import com.carrierpony.app.messaging.SealedKeyStore
@@ -47,10 +48,13 @@ class DesktopAccounts(private val storage: DesktopStorage, private val prefs: De
     fun setProfileName(fprHex: String, name: String?) =
         prefs.putString("cp.profile.$fprHex", name?.trim()?.takeIf { it.isNotEmpty() })
 
-    /** Generate a fresh v4 Ed25519 + Cv25519 identity. The user id email is the same placeholder
-     *  the phones use; CarrierPony has no accounts and never shows it. */
+    /** Generate a fresh identity. As on the phones from 4.0, a new identity is OpenPGP v6: an
+     *  Ed25519 primary key that signs, and an ML-KEM-768 + X25519 subkey for encryption.
+     *  Identities made before this stay v4 and keep working; nothing converts them. The user id
+     *  email is the same placeholder the phones use; CarrierPony has no accounts and never
+     *  shows it. */
     fun create(name: String, email: String = "user@carrierpony.app"): Identity {
-        val generated = CPIdentityGenerator.generateV4Identity(name, email)
+        val generated = CPIdentityGenerator.generateV6Identity(name, email)
         val fingerprint = Fingerprint.from(generated.fingerprint)
             ?: throw IllegalStateException("generated key has no usable fingerprint")
         val identity = Identity(fingerprint, generated.secretKey, generated.armoredPublicKey)
@@ -72,6 +76,9 @@ class DesktopAccounts(private val storage: DesktopStorage, private val prefs: De
         return IdentityBackup.export(identity, passphrase)
     }
 
+    /** The armored public key of one account, for handing to someone who will add it by key. */
+    fun armoredPublicKey(fprHex: String): String? = identities.load(fprHex)?.armoredPublicKey
+
     /** Import an existing armored OpenPGP private key. Throws KeyImportException with a
      *  user-facing message when the key is unsupported or the passphrase is wrong. */
     fun importKey(armored: String, passphrase: String?): Identity {
@@ -91,8 +98,14 @@ class DesktopAccounts(private val storage: DesktopStorage, private val prefs: De
         SealedKeyStore(storage.kv(DesktopStorage.SEALED), fprHex).purge()
         passphrases.delete(fprHex)
         ContactStore(storage.dir.toFile()).deleteFile(fprHex)
-        File(storage.dir.toFile(), "carrierpony-conversations-$fprHex.json").delete()
+        ContactRequestStore(storage.dir.toFile()).deleteFile(fprHex)
+        // Every per-account file ChatStore keeps: history, disappearing timers, envelopes held
+        // for an unfinished pairing, and unsent text.
+        for (kind in listOf("conversations", "timers", "held", "drafts")) {
+            File(storage.dir.toFile(), "carrierpony-$kind-$fprHex.json").delete()
+        }
         prefs.putString("cp.profile.$fprHex", null)
+        DesktopPairing.forgetAccount(prefs, fprHex)
         return identities.delete(fprHex)
     }
 

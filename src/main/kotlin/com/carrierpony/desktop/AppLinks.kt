@@ -46,6 +46,8 @@ object Links {
     const val SELF_HOST = "$WEBSITE/self-host"
     const val REPO = "https://github.com/norsehorse-dev/CarrierPonyDesktop"
     const val ISSUES = "$REPO/issues"
+    /** The crypto core this app compiles, in the repository it is vendored from. */
+    const val CORE = "https://github.com/norsehorse-dev/CarrierPonyAndroid/tree/HEAD/carrierponycore"
     const val RELAY_REPO = "https://github.com/norsehorse-dev/CarrierPony-Relay"
     const val PONY_FAMILY = "https://pony.norsehor.se"
     const val SUPPORT_EMAIL = "support@carrierpony.com"
@@ -68,7 +70,10 @@ object PonyApps {
         PonyApp("RelayPony", "https://relaypony.app", "settings_sub_relaypony", "iPhone · Android · macOS · Windows · Linux", "relaypony"),
         PonyApp("ScrubPony", "https://scrubpony.app", "settings_sub_scrubpony", "Android", "scrubpony"),
         PonyApp("VaultPony", "https://vaultpony.app", "settings_sub_vaultpony", "Android", "vaultpony"),
-        PonyApp("PassPony", "https://passpony.app", "settings_sub_passpony", "Android", "passpony")
+        PonyApp("PassPony", "https://passpony.app", "settings_sub_passpony", "Android", "passpony"),
+        PonyApp("TapPony", "https://tappony.app", "settings_sub_tappony", "iPhone · Android", "tappony"),
+        PonyApp("HashPony", "https://hashpony.app", "settings_sub_hashpony", "Android", "hashpony"),
+        PonyApp("StegPony", "https://stegpony.app", "settings_sub_stegpony", "Android", "stegpony")
     )
 }
 

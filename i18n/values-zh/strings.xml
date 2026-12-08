@@ -96,4 +96,6 @@
     <string name="d_notify_many">你有 %1$d 条新消息。</string>
     <string name="d_notify_from_one">来自 %1$s</string>
     <string name="d_notify_from_many">来自 %2$s 的 %1$d 条消息</string>
+    <string name="d_inbox_contact_requests">有人想加你为联系人。</string>
+    <string name="d_import_body">粘贴 OpenPGP 私钥，或从文件打开。密钥只保存在这台电脑上。如果密钥有口令保护，它会保持受保护状态。</string>
 </resources>

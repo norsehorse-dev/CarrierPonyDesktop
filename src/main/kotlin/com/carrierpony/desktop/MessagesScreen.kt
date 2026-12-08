@@ -6,6 +6,11 @@
 // a pill composer with the gradient send button). Groups and channels use the same pane with the
 // sender's name on incoming bubbles.
 //
+// Phone 4.0 parity lives here too: the contact-request and held-message notices above the list,
+// the waiting-for-pairing line and the disappearing timer in a conversation, copying message
+// text, unsent text kept per thread (ChatStore drafts), and a thread that only follows a new
+// message when it is already showing its end.
+//
 // Everything here draws and calls; the store logic is vendored ChatStore, the attachment rules are
 // Attachments.kt, and the pairing flow is DesktopPairing.
 
@@ -30,6 +35,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -59,7 +65,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -67,6 +75,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -88,6 +97,7 @@ import com.carrierpony.app.crypto.Fingerprint
 import com.carrierpony.app.envelope.Threading
 import com.carrierpony.app.messaging.ChatGroup
 import com.carrierpony.app.messaging.ChatMessage
+import com.carrierpony.app.messaging.ChatStore
 import com.carrierpony.app.messaging.Contact
 import com.carrierpony.app.messaging.Conversation
 import com.carrierpony.app.messaging.MessageDirection
@@ -131,6 +141,10 @@ fun MessagesScreen(controller: AppController, session: DesktopSession, accounts:
     var creatingGroup by remember { mutableStateOf<Boolean?>(null) }     // null: no dialog; false: group; true: channel
     var joiningChannel by remember { mutableStateOf(false) }
     var addingAccount by remember { mutableStateOf(false) }
+    var addingByKey by remember { mutableStateOf(false) }
+    var reviewingRequests by remember { mutableStateOf(false) }
+    val held by session.store.heldCount.collectAsState()
+    val requests by session.contactRequests.requestsFlow.collectAsState()
 
     fun conversationWith(contact: Contact): Conversation? = conversations[Threading.pairwise(me.hex, contact.fingerprint.hex)]
 
@@ -181,6 +195,7 @@ fun MessagesScreen(controller: AppController, session: DesktopSession, accounts:
                     hasContacts = contacts.isNotEmpty(),
                     onNewMessage = { newMessage = true },
                     onAddContact = { addingContact = true },
+                    onAddByKey = { addingByKey = true },
                     onNewGroup = { creatingGroup = false },
                     onNewChannel = { creatingGroup = true },
                     onJoinChannel = { joiningChannel = true }
@@ -191,6 +206,18 @@ fun MessagesScreen(controller: AppController, session: DesktopSession, accounts:
                 Row(modifier = Modifier.fillMaxWidth().padding(horizontal = Spacing.Medium, vertical = Spacing.Tight), verticalAlignment = Alignment.CenterVertically) {
                     StatusStrip(lastError ?: "", error = true, modifier = Modifier.weight(1f))
                     TextButton(onClick = { session.store.clearError() }) { Text(tr("common_dismiss")) }
+                }
+            }
+            if (requests.isNotEmpty()) {
+                Row(modifier = Modifier.fillMaxWidth().padding(horizontal = Spacing.Medium, vertical = Spacing.Tight), verticalAlignment = Alignment.CenterVertically) {
+                    StatusStrip(tr("d_inbox_contact_requests"), modifier = Modifier.weight(1f))
+                    TextButton(onClick = { reviewingRequests = true }) { Text(tr("pair_requests_header")) }
+                }
+            }
+            if (held > 0) {
+                Row(modifier = Modifier.fillMaxWidth().padding(horizontal = Spacing.Medium, vertical = Spacing.Tight), verticalAlignment = Alignment.CenterVertically) {
+                    StatusStrip(trQuantity("inbox_held_messages", held), modifier = Modifier.weight(1f))
+                    TextButton(onClick = { session.store.dismissHeld() }) { Text(tr("common_dismiss")) }
                 }
             }
             if (rows.isEmpty()) {
@@ -230,6 +257,8 @@ fun MessagesScreen(controller: AppController, session: DesktopSession, accounts:
     creatingGroup?.let { isChannel -> NewGroupDialog(session, isChannel, contacts, onClose = { creatingGroup = null }) }
     if (joiningChannel) JoinChannelDialog(session, onClose = { joiningChannel = false })
     if (addingAccount) AddAccountDialog(controller, onClose = { addingAccount = false })
+    if (addingByKey) AddByKeyDialog(session, onClose = { addingByKey = false }, onAdded = { ui.selection = Selection.Peer(it.fingerprint) })
+    if (reviewingRequests) ContactRequestsDialog(session, onClose = { reviewingRequests = false }, onAccepted = { ui.selection = Selection.Peer(it.fingerprint) })
 }
 
 /** The account name with a chevron; a click lists the other accounts and an add row. */
@@ -275,13 +304,14 @@ private fun AccountSwitcher(controller: AppController, accounts: DesktopAccounts
 
 /** The compose pencil and its menu. */
 @Composable
-private fun ComposeMenu(hasContacts: Boolean, onNewMessage: () -> Unit, onAddContact: () -> Unit, onNewGroup: () -> Unit, onNewChannel: () -> Unit, onJoinChannel: () -> Unit) {
+private fun ComposeMenu(hasContacts: Boolean, onNewMessage: () -> Unit, onAddContact: () -> Unit, onAddByKey: () -> Unit, onNewGroup: () -> Unit, onNewChannel: () -> Unit, onJoinChannel: () -> Unit) {
     var open by remember { mutableStateOf(false) }
     Box {
         RoundIconButton(Icons.Filled.Edit, contentDescription = tr("inbox_new_message_cd"), onClick = { open = true })
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             DropdownMenuItem(text = { Text(tr("inbox_new_message")) }, enabled = hasContacts, onClick = { open = false; onNewMessage() })
             DropdownMenuItem(text = { Text(tr("settings_pair_with")) }, onClick = { open = false; onAddContact() })
+            DropdownMenuItem(text = { Text(tr("pair_add_by_key")) }, onClick = { open = false; onAddByKey() })
             DropdownMenuItem(text = { Text(tr("group_new")) }, enabled = hasContacts, onClick = { open = false; onNewGroup() })
             DropdownMenuItem(text = { Text(tr("channel_new")) }, onClick = { open = false; onNewChannel() })
             DropdownMenuItem(text = { Text(tr("channel_subscribe")) }, onClick = { open = false; onJoinChannel() })
@@ -341,13 +371,45 @@ private fun timeline(messages: List<ChatMessage>): List<TimelineItem> {
     return out
 }
 
+/** True while the thread is showing its end, give or take the rows one new message adds (the
+ *  bubble and, on a new day, its separator). A new message only pulls the thread down when this
+ *  holds or the message is yours, so reading older messages keeps its place. */
+@Composable
+private fun rememberAtEnd(listState: LazyListState, key: Any): State<Boolean> {
+    val atEnd = remember(key) { mutableStateOf(true) }
+    LaunchedEffect(listState, key) {
+        snapshotFlow {
+            val info = listState.layoutInfo
+            (info.visibleItemsInfo.lastOrNull()?.index ?: -1) to info.totalItemsCount
+        }.collect { (last, total) -> atEnd.value = total == 0 || last >= total - 3 }
+    }
+    return atEnd
+}
+
+/** The label for a disappearing-timer length, or Off for none. Presets only; anything else
+ *  (a peer cannot set one) reads as On. */
+internal fun timerLabel(ttl: Long?): String = when (ttl) {
+    null -> tr("chat_disappearing_off")
+    3_600L -> tr("chat_disappearing_1h")
+    21_600L -> tr("chat_disappearing_6h")
+    86_400L -> tr("chat_disappearing_1d")
+    604_800L -> tr("chat_disappearing_1w")
+    2_419_200L -> tr("chat_disappearing_4w")
+    else -> tr("chat_disappearing_on")
+}
+
 @Composable
 private fun ConversationPane(session: DesktopSession, contact: Contact, conversation: Conversation?, drops: MutableStateFlow<List<Path>>, onClosed: () -> Unit) {
     val ui = rememberCoroutineScope()
     val messages = conversation?.sortedMessages ?: emptyList()
     val line = remember(messages) { timeline(messages) }
     val listState = rememberLazyListState()
-    var draft by remember(contact.fingerprint) { mutableStateOf("") }
+    val atEnd = rememberAtEnd(listState, contact.fingerprint)
+    var opened by remember(contact.fingerprint) { mutableStateOf(false) }
+    var showTimer by remember(contact.fingerprint) { mutableStateOf(false) }
+    val timers by session.store.disappearingTimers.collectAsState()
+    val timer = timers[Threading.pairwise(session.identity.fingerprint.hex, contact.fingerprint.hex)]
+    val awaiting by session.pairing.awaitingPeers.collectAsState()
     var showSafetyNumber by remember(contact.fingerprint) { mutableStateOf(false) }
     var showNickname by remember(contact.fingerprint) { mutableStateOf(false) }
     var confirm by remember(contact.fingerprint) { mutableStateOf<String?>(null) }   // "clear", "delete", "unpair"
@@ -357,11 +419,13 @@ private fun ConversationPane(session: DesktopSession, contact: Contact, conversa
     val name = contact.displayName ?: UiFormat.shortFingerprint(contact.fingerprint)
 
     LaunchedEffect(contact.fingerprint, messages.size) {
-        if (line.isNotEmpty()) listState.scrollToItem(line.size - 1)
+        val mine = messages.lastOrNull()?.direction == MessageDirection.OUTGOING
+        if (line.isNotEmpty() && (!opened || mine || atEnd.value)) listState.scrollToItem(line.size - 1)
+        opened = true
         conversation?.let { c -> withContext(Dispatchers.Default) { session.store.markRead(c.threadID) } }
     }
 
-    val composer = rememberComposer(contact.fingerprint.hex, drops, canPost = true) { text, files ->
+    val composer = rememberComposer(contact.fingerprint.hex, drops, canPost = true, store = session.store, draftKey = ChatStore.draftKey(contact.fingerprint)) { text, files ->
         ui.launch { withContext(Dispatchers.Default) { session.store.send(text = text, attachments = files, to = contact) } }
     }
 
@@ -384,6 +448,10 @@ private fun ConversationPane(session: DesktopSession, contact: Contact, conversa
                         Spacer(Modifier.width(2.dp))
                         Text(tr("d_chat_on_lan"), style = MaterialTheme.typography.labelSmall, color = Brand.Accent)
                     }
+                    if (timer != null) {
+                        Spacer(Modifier.width(Spacing.Small))
+                        Text(tr("chat_disappearing_active", timerLabel(timer)), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
             }
             Box {
@@ -391,6 +459,7 @@ private fun ConversationPane(session: DesktopSession, contact: Contact, conversa
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     DropdownMenuItem(text = { Text(tr("safety_title")) }, onClick = { menu = false; showSafetyNumber = true })
                     DropdownMenuItem(text = { Text(if (contact.nickname == null) tr("chat_set_nickname") else tr("chat_edit_nickname")) }, onClick = { menu = false; showNickname = true })
+                    DropdownMenuItem(text = { Text(tr("chat_disappearing_title")) }, onClick = { menu = false; showTimer = true })
                     DropdownMenuItem(text = { Text(tr("chat_clear_history")) }, onClick = { menu = false; confirm = "clear" })
                     DropdownMenuItem(text = { Text(tr("inbox_delete_conversation")) }, onClick = { menu = false; confirm = "delete" })
                     DropdownMenuItem(text = { Text(tr("inbox_unpair"), color = MaterialTheme.colorScheme.error) }, onClick = { menu = false; confirm = "unpair" })
@@ -398,6 +467,9 @@ private fun ConversationPane(session: DesktopSession, contact: Contact, conversa
             }
         }
         HairlineRule()
+        if (contact.fingerprint.hex in awaiting) {
+            StatusStrip(tr("chat_awaiting_pairing", name), modifier = Modifier.padding(horizontal = Spacing.Large, vertical = Spacing.Tight))
+        }
         if (messages.isEmpty()) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 EmptyState(icon = Icons.Filled.Lock, title = tr("chat_empty_title"), message = tr("chat_empty_body"))
@@ -426,6 +498,7 @@ private fun ConversationPane(session: DesktopSession, contact: Contact, conversa
 
     if (showSafetyNumber) SafetyNumberDialog(session, contact, onClose = { showSafetyNumber = false })
     if (showNickname) NicknameDialog(session, contact, onClose = { showNickname = false })
+    if (showTimer) DisappearingDialog(session, contact, timer, onClose = { showTimer = false })
     when (confirm) {
         "clear" -> ConfirmDialog(
             title = tr("chat_clear_history_title"), body = tr("chat_clear_history_body"), action = tr("common_clear"), destructive = true,
@@ -467,16 +540,20 @@ private fun GroupPane(session: DesktopSession, group: ChatGroup, messages: List<
     var menu by remember(group.groupID) { mutableStateOf(false) }
     var confirmLeave by remember(group.groupID) { mutableStateOf(false) }
     var status by remember(group.groupID) { mutableStateOf<String?>(null) }
+    val atEnd = rememberAtEnd(listState, group.groupID)
+    var opened by remember(group.groupID) { mutableStateOf(false) }
 
     fun nameOf(fpr: Fingerprint): String =
         session.contacts.contact(fpr)?.displayName ?: group.member(fpr)?.name ?: UiFormat.shortFingerprint(fpr)
 
     LaunchedEffect(group.groupID, sorted.size) {
-        if (line.isNotEmpty()) listState.scrollToItem(line.size - 1)
+        val mine = sorted.lastOrNull()?.direction == MessageDirection.OUTGOING
+        if (line.isNotEmpty() && (!opened || mine || atEnd.value)) listState.scrollToItem(line.size - 1)
+        opened = true
         withContext(Dispatchers.Default) { session.store.markGroupRead(group.groupID) }
     }
 
-    val composer = rememberComposer(group.groupID, drops, canPost = canPost) { text, files ->
+    val composer = rememberComposer(group.groupID, drops, canPost = canPost, store = session.store, draftKey = ChatStore.groupDraftKey(group.groupID)) { text, files ->
         ui.launch { withContext(Dispatchers.Default) { session.store.sendGroupMessage(group.groupID, text ?: "", files) } }
     }
 
@@ -574,6 +651,7 @@ private fun DaySeparator(label: String) {
 private fun MessageRow(message: ChatMessage, senderName: String?, onDeleteForMe: () -> Unit, onDeleteForEveryone: (() -> Unit)?) {
     val outgoing = message.direction == MessageDirection.OUTGOING
     val items = buildList {
+        message.text?.takeIf { it.isNotEmpty() }?.let { text -> add(ContextMenuItem(tr("common_copy")) { copyToClipboard(text) }) }
         add(ContextMenuItem(tr("chat_delete_for_me"), onDeleteForMe))
         if (onDeleteForEveryone != null) add(ContextMenuItem(tr("chat_delete_for_everyone"), onDeleteForEveryone))
     }
@@ -721,9 +799,19 @@ private fun AttachmentChip(attachment: ChatMessage.Attachment, onAccent: Boolean
 
 // The composer
 
-/** Draft text, queued files and the send action for one thread. Remembered per thread key. */
-class ComposerState(private val onSend: (String?, List<OutgoingMessage.Attachment>) -> Unit, val canPost: Boolean) {
-    var draft by mutableStateOf("")
+/** Draft text, queued files and the send action for one thread. Remembered per thread key.
+ *  The text starts from what ChatStore kept for the thread and every change goes back to it
+ *  through [onDraft], so unsent text survives a lock, a thread switch and a restart. */
+class ComposerState(
+    private val onSend: (String?, List<OutgoingMessage.Attachment>) -> Unit,
+    val canPost: Boolean,
+    initialDraft: String = "",
+    private val onDraft: (String) -> Unit = {},
+) {
+    var draft by mutableStateOf(initialDraft)
+        private set
+
+    fun type(text: String) { draft = text; onDraft(text) }
     var pending by mutableStateOf<List<OutgoingMessage.Attachment>>(emptyList())
     var notice by mutableStateOf<String?>(null)
 
@@ -739,15 +827,24 @@ class ComposerState(private val onSend: (String?, List<OutgoingMessage.Attachmen
         if (!canSend) return
         val text = draft.trim().ifEmpty { null }
         val files = pending
-        draft = ""; pending = emptyList(); notice = null
+        type(""); pending = emptyList(); notice = null
         onSend(text, files)
     }
 }
 
 @Composable
-private fun rememberComposer(key: Any, drops: MutableStateFlow<List<Path>>, canPost: Boolean, onSend: (String?, List<OutgoingMessage.Attachment>) -> Unit): ComposerState {
+private fun rememberComposer(
+    key: Any,
+    drops: MutableStateFlow<List<Path>>,
+    canPost: Boolean,
+    store: ChatStore,
+    draftKey: String,
+    onSend: (String?, List<OutgoingMessage.Attachment>) -> Unit
+): ComposerState {
     val ui = rememberCoroutineScope()
-    val state = remember(key) { ComposerState(onSend, canPost) }
+    val state = remember(key) { ComposerState(onSend, canPost, store.draft(draftKey)) { text -> store.setDraft(draftKey, text) } }
+    // Leaving the thread writes its unsent text at once instead of waiting out the save delay.
+    DisposableEffect(key) { onDispose { store.saveDraftsNow() } }
 
     fun addFiles(paths: List<Path>) {
         if (paths.isEmpty() || !canPost) return
@@ -818,7 +915,7 @@ private fun Composer(state: ComposerState, placeholder: String) {
             }
             TextField(
                 value = state.draft,
-                onValueChange = { state.draft = it },
+                onValueChange = { state.type(it) },
                 placeholder = { Text(placeholder) },
                 maxLines = 6,
                 shape = RoundedCornerShape(22.dp),

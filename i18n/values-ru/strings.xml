@@ -96,4 +96,6 @@
     <string name="d_notify_many">Новых сообщений: %1$d.</string>
     <string name="d_notify_from_one">От %1$s</string>
     <string name="d_notify_from_many">Сообщений от %2$s: %1$d</string>
+    <string name="d_inbox_contact_requests">Кто-то хочет добавить вас в контакты.</string>
+    <string name="d_import_body">Вставьте закрытый ключ OpenPGP или откройте его из файла. Ключ останется на этом компьютере. Если он защищён парольной фразой, он остаётся защищённым.</string>
 </resources>

@@ -78,6 +78,11 @@ class LanDirectTest {
                 val alice = open("Alice", relay, scope, "a".repeat(32), bus) { lanOn }
                 val bob = open("Bob", relay, scope, "b".repeat(32), bus) { lanOn }
                 alice.contacts.add(contact(bob, "Bob")); bob.contacts.add(contact(alice, "Alice"))
+                // Bob is known to the relay before Alice starts. Her start() announces her inbound
+                // key to him, and a deposit for a fingerprint with no device is dropped. Since the
+                // 4.0.2 sync the store shares keys at most once every 30 seconds, so a lost
+                // announcement cannot be repeated inside a test.
+                bob.relay.registerDevice(label = "desktop")
                 alice.start(3600); bob.start(3600)
 
                 // Discovery runs regardless of the setting: both see one nearby node.
@@ -90,10 +95,7 @@ class LanDirectTest {
                     alice.store.send(text = "warm $i", to = alice.contacts.contact(bob.identity.fingerprint)!!); bob.store.refresh()
                     bob.store.send(text = "back $i", to = bob.contacts.contact(alice.identity.fingerprint)!!); alice.store.refresh()
                 }
-                // Alice announced her inbound key at start(), before Bob had registered with the
-                // relay, so that announcement was lost; a phone heals this on its next 30-second
-                // window refresh. resync re-announces now.
-                alice.store.resyncSealedKeys(); bob.store.refresh(); alice.store.refresh()
+                bob.store.refresh(); alice.store.refresh()
                 assertTrue(alice.store.lanContactKeys().isNotEmpty() && bob.store.lanContactKeys().isNotEmpty(), "both sides need the pair key")
 
                 lanOn = true

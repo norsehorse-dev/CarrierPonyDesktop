@@ -48,7 +48,8 @@ class Cli(
     companion object {
         val VERBS = setOf(
             "init", "create", "restore", "backup", "import-key", "accounts", "use", "relay",
-            "invite", "accept", "list-contacts", "send", "inbox"
+            "invite", "accept", "list-contacts", "send", "inbox",
+            "pubkey", "add-key", "requests", "accept-request", "decline-request"
         )
 
         const val USAGE = """Messaging commands (they share the app's data, and need the launch passphrase):
@@ -57,13 +58,19 @@ class Cli(
   create <name>                 Create a new identity
   restore <backup-file>         Bring an identity over from a phone or desktop backup
   backup <out-file>             Write a passphrase-protected backup of the selected identity
-  import-key <armored-key-file> Use an existing Ed25519 OpenPGP private key as an identity
+  import-key <armored-key-file> Use an existing OpenPGP private key as an identity (v4 Ed25519
+                                with Curve25519, or v6 Ed25519 with ML-KEM-768 + X25519)
   accounts                      List identities (* marks the selected one)
   use <fingerprint>             Select an identity
   relay [<https-url> | default] Show or set the relay
   invite [--in-person] [--wait <seconds>]
                                 Publish a pairing invite, print it, wait for it to be accepted
   accept <invite>               Accept an invite (CPPAIR1:...)
+  pubkey                        Print the selected identity's public key
+  add-key <public-key-file>     Add a contact from their public key and send them a request
+  requests                      List contact requests from people who added you by key
+  accept-request <fingerprint>  Accept a contact request (a unique fingerprint suffix works)
+  decline-request <fingerprint> Decline a contact request
   list-contacts                 List contacts
   send <contact> <text...>      Send a message. <contact> is a fingerprint, a unique fingerprint
                                 suffix, or a unique name
@@ -174,6 +181,11 @@ CARRIERPONY_KEY_PASSPHRASE, CARRIERPONY_DATA_DIR."""
             "list-contacts" -> listContacts()
             "send" -> send(rest)
             "inbox" -> inbox(rest)
+            "pubkey" -> pubkey()
+            "add-key" -> addKey(rest)
+            "requests" -> requests()
+            "accept-request" -> answerRequest(rest, accept = true)
+            "decline-request" -> answerRequest(rest, accept = false)
             else -> throw CliError(ExitCode.USAGE, "unknown command. Run: carrierpony help")
         }
     }
@@ -284,6 +296,57 @@ CARRIERPONY_KEY_PASSPHRASE, CARRIERPONY_DATA_DIR."""
         withSession(open()) { session ->
             val contact = session.pairing.acceptInvite(text)
             out.println("paired ${contact.fingerprint.hex} ${contact.trust.wire} ${contact.displayName ?: ""}".trimEnd())
+        }
+    }
+
+    private fun pubkey() {
+        out.print(selected(open()).armoredPublicKey.trimEnd() + "\n")
+    }
+
+    private fun addKey(rest: List<String>) {
+        val file = rest.singleOrNull() ?: usage("add-key <public-key-file>")
+        val o = open()
+        val path = Paths.get(file)
+        if (Files.size(path) > com.carrierpony.core.CPContactKey.MAX_INPUT_BYTES) throw CliError(ExitCode.FAILURE, tr("pair_key_err_file"))
+        val input = Files.readAllBytes(path)
+        withSession(o) { session ->
+            when (val result = session.pairing.addContactByKey(input)) {
+                is AddByKeyResult.Added -> out.println("added ${result.contact.fingerprint.hex} ${result.contact.trust.wire} ${result.contact.displayName ?: ""}".trimEnd())
+                is AddByKeyResult.AlreadyContact -> throw CliError(ExitCode.FAILURE, tr("pair_key_err_already", result.contact.displayName ?: shortFpr(result.contact.fingerprint.hex)))
+                AddByKeyResult.OwnKey -> throw CliError(ExitCode.FAILURE, tr("pair_key_err_own"))
+                AddByKeyResult.SecretKey -> throw CliError(ExitCode.FAILURE, tr("pair_key_err_secret"))
+                AddByKeyResult.NotAKey -> throw CliError(ExitCode.FAILURE, tr("pair_key_err_not_key"))
+                AddByKeyResult.Unsupported -> throw CliError(ExitCode.FAILURE, tr("pair_key_err_unsupported"))
+                AddByKeyResult.NotOnRelay -> throw CliError(ExitCode.RELAY, tr("pair_key_err_not_on_relay"))
+                AddByKeyResult.CouldNotSend -> throw CliError(ExitCode.RELAY, tr("pair_key_err_send"))
+            }
+        }
+    }
+
+    private fun requests() {
+        // The session's first inbox pass is what brings new requests in.
+        withSession(open()) { session ->
+            for (r in session.contactRequests.requests) out.println("${r.fingerprint.hex} ${r.name ?: ""}".trimEnd())
+        }
+    }
+
+    private fun answerRequest(rest: List<String>, accept: Boolean) {
+        val who = rest.singleOrNull()?.replace(" ", "")?.uppercase()
+            ?: usage(if (accept) "accept-request <fingerprint>" else "decline-request <fingerprint>")
+        withSession(open()) { session ->
+            val matches = session.contactRequests.requests.filter { it.fingerprint.hex == who || (who.length >= 8 && it.fingerprint.hex.endsWith(who)) }
+            val request = when (matches.size) {
+                1 -> matches[0]
+                0 -> throw CliError(ExitCode.FAILURE, "no contact request matches '$who'. See: carrierpony requests")
+                else -> throw CliError(ExitCode.FAILURE, "'$who' matches ${matches.size} requests. Use the full fingerprint")
+            }
+            if (accept) {
+                val contact = session.pairing.acceptContactRequest(request)
+                out.println("added ${contact.fingerprint.hex} ${contact.trust.wire} ${contact.displayName ?: ""}".trimEnd())
+            } else {
+                session.pairing.declineContactRequest(request)
+                out.println("declined ${request.fingerprint.hex}")
+            }
         }
     }
 

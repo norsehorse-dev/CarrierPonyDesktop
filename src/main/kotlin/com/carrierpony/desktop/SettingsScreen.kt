@@ -52,7 +52,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.carrierpony.app.AppConfig
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.awt.FileDialog
 import java.awt.Frame
 import java.nio.file.Paths
@@ -68,7 +70,7 @@ fun SettingsScreen(controller: AppController, session: DesktopSession, accounts:
         Column(modifier = Modifier.widthIn(max = CONTENT_WIDTH).padding(horizontal = Spacing.Large, vertical = Spacing.Medium), verticalArrangement = Arrangement.spacedBy(Spacing.Large)) {
             TabTitle(tr("settings_title"))
             status?.let { StatusStrip(it) }
-            AccountsSection(controller, session, accounts)
+            AccountsSection(controller, session, accounts, onStatus)
             AppearanceSection()
             NotificationsSection(controller.settings, onStatus)
             FilesSection(controller.settings, onStatus)
@@ -110,8 +112,13 @@ private fun ToggleRow(title: String, subtitle: String? = null, checked: Boolean,
 // Accounts
 
 @Composable
-private fun AccountsSection(controller: AppController, session: DesktopSession, accounts: DesktopAccounts) {
+private fun AccountsSection(controller: AppController, session: DesktopSession, accounts: DesktopAccounts, onStatus: (String) -> Unit) {
     val ui = rememberCoroutineScope()
+    var restoring by remember { mutableStateOf(false) }
+    var importing by remember { mutableStateOf(false) }
+    var confirmResync by remember { mutableStateOf(false) }
+    var pairing by remember { mutableStateOf(false) }
+    var addingByKey by remember { mutableStateOf(false) }
     val me = session.identity.fingerprint.hex
     var adding by remember { mutableStateOf(false) }
     var backingUp by remember { mutableStateOf(false) }
@@ -154,9 +161,49 @@ private fun AccountsSection(controller: AppController, session: DesktopSession, 
                 OutlinedButton(onClick = { backingUp = true }) { Text(tr("settings_backup")) }
                 OutlinedButton(onClick = { adding = true }) { Text(tr("accounts_add")) }
             }
+            Row(horizontalArrangement = Arrangement.spacedBy(Spacing.Small)) {
+                OutlinedButton(onClick = { restoring = true }) { Text(tr("settings_restore")) }
+                OutlinedButton(onClick = { importing = true }) { Text(tr("settings_import_key")) }
+            }
+            HairlineRule(Modifier.padding(vertical = Spacing.Tight))
+            SubHeading(tr("settings_this_account"))
+            // The same two dialogs the compose menu in Messages opens. The phones keep pairing in
+            // Settings, so people look for it here.
+            Row(horizontalArrangement = Arrangement.spacedBy(Spacing.Small)) {
+                OutlinedButton(onClick = { pairing = true }) { Text(tr("settings_pair_with")) }
+                OutlinedButton(onClick = { addingByKey = true }) { Text(tr("pair_add_by_key")) }
+            }
+            OwnKeyButtons(session.identity.fingerprint, session.identity.armoredPublicKey, onStatus)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(tr("settings_sealed_resync"), style = MaterialTheme.typography.bodyMedium)
+                    HelpText(tr("settings_sealed_resync_sub"))
+                }
+                Spacer(Modifier.width(Spacing.Medium))
+                OutlinedButton(enabled = !busy, onClick = { confirmResync = true }) { Text(tr("settings_sealed_resync_confirm_action")) }
+            }
         }
     }
 
+    if (pairing) AddContactDialog(session, onClose = { pairing = false }, onPaired = {})
+    if (addingByKey) AddByKeyDialog(session, onClose = { addingByKey = false }, onAdded = {})
+    if (restoring) AddAccountDialog(controller, onClose = { restoring = false }, startFromBackup = true)
+    if (importing) ImportKeyDialog(controller, onClose = { importing = false })
+    if (confirmResync) {
+        ConfirmDialog(
+            title = tr("settings_sealed_resync_confirm_title"), body = tr("settings_sealed_resync_confirm_body"), action = tr("settings_sealed_resync_confirm_action"),
+            onConfirm = {
+                confirmResync = false
+                busy = true
+                ui.launch {
+                    withContext(Dispatchers.Default) { session.store.resyncSealedKeys() }
+                    busy = false
+                    onStatus(tr("settings_sealed_resync_done_body"))
+                }
+            },
+            onClose = { confirmResync = false }
+        )
+    }
     if (adding) AddAccountDialog(controller, onClose = { adding = false })
     if (backingUp) BackupDialog(accounts, me, onClose = { backingUp = false })
     confirmRemove?.let { hex ->
@@ -411,6 +458,7 @@ private fun AboutSection(onStatus: (String) -> Unit) {
             Spacer(Modifier.height(Spacing.Small))
             LinkRow(tr("d_about_website"), Links.WEBSITE, onStatus)
             LinkRow(tr("d_about_repo"), Links.REPO, onStatus)
+            LinkRow(tr("settings_source_core"), Links.CORE, onStatus)
             LinkRow(tr("d_about_issues"), Links.ISSUES, onStatus)
             LinkRow(tr("settings_send_feedback"), mailto(Links.SUPPORT_EMAIL, tr("d_feedback_subject")), onStatus)
             Spacer(Modifier.height(Spacing.Small))

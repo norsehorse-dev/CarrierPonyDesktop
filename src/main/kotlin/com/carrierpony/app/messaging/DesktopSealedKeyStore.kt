@@ -35,6 +35,15 @@ class SealedKeyStore(private val kv: SecureKV, private val identityHex: String) 
         return id
     }
 
+    /** The sealed device_id and device_key if this account already has them, without minting
+     *  either. Same contract as Android's: for work that must not create a device the app has
+     *  never registered. */
+    fun existingDevice(): Pair<String, String>? {
+        val id = kv.getString(ns(DEVICE_ID)) ?: return null
+        val key = kv.getString(ns(DEVICE_KEY)) ?: return null
+        return id to key
+    }
+
     /** Mint a FRESH random sealed device_id (keeping device_key), so the next register-device
      *  lands on a device row the relay has never claimed. Recovers from a relay 401. */
     fun rotateDeviceIdentity() {

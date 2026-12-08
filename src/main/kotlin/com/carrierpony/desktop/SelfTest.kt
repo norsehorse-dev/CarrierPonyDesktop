@@ -101,6 +101,35 @@ object SelfTest {
             opened.contentEquals(a.secretKey) && wrongRejected
         }
 
+        // What every new account uses from 4.0: an OpenPGP v6 identity with an ML-KEM-768 +
+        // X25519 subkey. Run here so a packaged runtime that lacks something the composite KEM
+        // or the v6 key generator needs fails CI's selftest, not a user's first launch.
+        var v6: CPGeneratedIdentity? = null
+        step("generate a v6 Ed25519 identity with an ML-KEM-768 + X25519 subkey") {
+            val made = CPIdentityGenerator.generateV6Identity("Carol", "carol@carrierpony.com")
+            v6 = made
+            made.fingerprint.length == 64 && CPKeyInfo.primaryFingerprint(made.armoredPublicKey) == made.fingerprint
+        }
+        val carol = v6
+        val carolPublic = carol?.let { CPArmor.dearmor(it.armoredPublicKey) }
+        if (carol != null && carolPublic != null) {
+            step("v6 detached signature verifies") {
+                val challenge = "selftest-challenge-v6".toByteArray()
+                CPMessenger.verifyDetached(CPMessenger.detachedSignature(challenge, carol.secretKey, null), challenge, carol.armoredPublicKey)
+            }
+            step("sign-and-encrypt, then decrypt-and-verify, v4 Alice to v6 Carol and back") {
+                val plaintext = "selftest v6".toByteArray()
+                val toCarol = CPMessenger.signAndEncrypt(plaintext, a.secretKey, null, carolPublic)
+                val atCarol = CPMessenger.decryptAndVerify(toCarol, carol.secretKey, null) { fpr -> if (fpr == a.fingerprint) aPublic else null }
+                val toAlice = CPMessenger.signAndEncrypt(plaintext, carol.secretKey, null, aPublic)
+                val atAlice = CPMessenger.decryptAndVerify(toAlice, a.secretKey, null) { fpr -> if (fpr == carol.fingerprint) carolPublic else null }
+                atCarol.plaintext.contentEquals(plaintext) && atCarol.senderFingerprint == a.fingerprint &&
+                    atAlice.plaintext.contentEquals(plaintext) && atAlice.senderFingerprint == carol.fingerprint
+            }
+        } else {
+            step("v6 public key dearmors") { false }
+        }
+
         println(if (failures == 0) "selftest: PASSED" else "selftest: FAILED ($failures step(s))")
         return if (failures == 0) 0 else 1
     }

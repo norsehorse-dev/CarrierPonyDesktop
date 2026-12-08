@@ -37,7 +37,8 @@ class I18nTest {
     @Test
     fun everyKeyTheUiUsesExists() {
         I18n.pinEnglish()
-        val missing = sourceKeys().filter { !I18n.has(it) }.sorted()
+        // A key read through trQuantity is a plurals entry: it has forms, not one template.
+        val missing = sourceKeys().filter { !I18n.has(it) && I18n.pluralTemplate(it, "other") == null }.sorted()
         assertTrue(missing.isEmpty(), "keys with no string in either layer: $missing")
     }
 
@@ -69,7 +70,10 @@ class I18nTest {
                 if (tag == "en") continue
                 val localized = I18n.tableOf(layer, tag)
                 for ((key, template) in localized) {
-                    val base = english[key] ?: run { problems += "$layer/$tag: $key is not in the English file"; continue }
+                    // A plural form English does not have (Russian few and many) answers to English's other.
+                    val base = english[key]
+                        ?: (if ('/' in key) english[key.substringBefore('/') + "/other"] else null)
+                        ?: run { problems += "$layer/$tag: $key is not in the English file"; continue }
                     if (placeholders(base) != placeholders(template)) problems += "$layer/$tag: $key placeholders ${placeholders(template)} vs English ${placeholders(base)}"
                 }
             }

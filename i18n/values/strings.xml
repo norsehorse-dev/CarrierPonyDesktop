@@ -114,4 +114,6 @@
     <string name="d_notify_from_one">From %1$s</string>
     <string name="d_notify_from_many">%1$d messages from %2$s</string>
 
+    <string name="d_inbox_contact_requests">Someone wants to connect.</string>
+    <string name="d_import_body">Paste an OpenPGP private key, or open it from a file. The key stays on this computer. If it has a passphrase, it stays protected.</string>
 </resources>

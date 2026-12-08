@@ -34,6 +34,10 @@ class FakeRelay : AutoCloseable {
     /** When set, pair/accept hands back THIS key instead of the offerer's: a relay in the middle. */
     @Volatile var swapKey: String? = null
 
+    /** When set, a send to a fingerprint with no registered device is refused with 404, as the
+     *  real relay does. Off by default, so tests that send before the peer registers keep working. */
+    @Volatile var strictRecipients: Boolean = false
+
     private val server: HttpServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
         executor = Executors.newCachedThreadPool()
         createContext("/") { exchange -> handle(exchange) }
@@ -76,10 +80,13 @@ class FakeRelay : AutoCloseable {
         "/v1/send" -> {
             val to = b.getString("to_fpr")
             val id = UUID.randomUUID().toString()
-            for (device in devicesByFpr[to].orEmpty()) {
-                queues.getOrPut("$to|$device") { mutableListOf() }.add(Stored(id, b.getString("envelope"), null))
+            if (strictRecipients && devicesByFpr[to].isNullOrEmpty()) 404 to JSONObject().put("error", "unknown_recipient")
+            else {
+                for (device in devicesByFpr[to].orEmpty()) {
+                    queues.getOrPut("$to|$device") { mutableListOf() }.add(Stored(id, b.getString("envelope"), null))
+                }
+                ok(JSONObject().put("message_id", id).put("expires_at", b.optLong("expires_at")))
             }
-            ok(JSONObject().put("message_id", id).put("expires_at", b.optLong("expires_at")))
         }
 
         "/v1/inbox" -> ok(JSONObject().put("messages", messages(queues["${b.getString("fpr")}|${b.getString("device_id")}"])))

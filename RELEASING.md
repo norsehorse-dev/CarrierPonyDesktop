@@ -114,6 +114,10 @@ done
 shasum -a 256 -c SHA256SUMS
 ```
 
+If `gpg -u` reports `No secret key` for a key you know you have, check `echo $GNUPGHOME`. A
+test run can leave it pointing at a temporary keyring for the rest of that terminal session;
+`unset GNUPGHOME` puts gpg back on `~/.gnupg`.
+
 Nine `Good signature` lines before going further. Then:
 
 ```sh
