@@ -24,6 +24,7 @@ import com.carrierpony.app.crypto.Fingerprint
 import com.carrierpony.app.crypto.PublicKey
 import com.carrierpony.app.envelope.CPN1
 import com.carrierpony.app.envelope.Manifest
+import com.carrierpony.app.pairing.PairingCaps
 import com.carrierpony.app.pairing.ChannelInvite
 import com.carrierpony.app.pairing.PairingSupport
 import com.carrierpony.core.CPKeyInfo
@@ -34,6 +35,8 @@ import com.carrierpony.app.relay.RelayException
 import com.carrierpony.app.relay.MailboxCrypto
 import com.carrierpony.app.relay.SealedInboxMessage
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -60,6 +63,9 @@ class ChatStore(
     private val multiDevice: Boolean = true,
     private val defaultTTL: Long = 30L * 86_400,
     private val updatePeerName: (Fingerprint, String?) -> Unit = { _, _ -> },
+    // Record what a contact's app says it supports, from a profile or caps op.
+    // Wired to ContactStore.setCaps.
+    private val updatePeerCaps: (Fingerprint, List<String>) -> Unit = { _, _ -> },
     // Add or replace a contact (used by channel subscribe: the admin adds a new
     // subscriber, the subscriber adds the channel admin). Wired to ContactStore.
     private val addContact: (Contact) -> Unit = {},
@@ -87,7 +93,21 @@ class ChatStore(
     private val lanSkipRelay: () -> Boolean = { false },
     // The label this device registers with the relay. The phones keep the default;
     // the desktop client, which compiles this file verbatim, passes its own.
-    private val deviceLabel: String = "android"
+    private val deviceLabel: String = "android",
+    // Completes a pairing offer this identity created, from the responder's own
+    // pair-complete control op: (invite token, responder armored public key),
+    // true when the token matched an offer we issued and the contact was added.
+    // The relay's pair/status record is the primary path; this one keeps working
+    // when the offerer's app was closed until that record was gone. Wired by AppModel.
+    private val pairComplete: ((String, String) -> Boolean)? = null,
+    // Keep a contact request whose envelope checked out against the key it
+    // carries: (fingerprint, armored key, name, caps). Returns false when it
+    // was not kept. Null on a store that has nowhere to put one (background
+    // refresh); such a store leaves the envelope held for the next real one.
+    private val contactRequest: ((Fingerprint, String, String?, List<String>?) -> Boolean)? = null,
+    // Called under the receive lock whenever an envelope from a peer opens, so
+    // AppModel can clear the "waiting for them to finish pairing" state. Keep it cheap.
+    private val peerSeen: ((Fingerprint) -> Unit)? = null
 ) {
 
     private val factory = EnvelopeFactory(crypto)
@@ -98,6 +118,14 @@ class ChatStore(
      *  layer (M2); M1 uses it for a received-count test. */
     @Volatile var onSignal: ((String, String, String?, String?) -> Unit)? = null
     private val fileURL = File(storageDir, "carrierpony-conversations-${identity.hex}.json")
+    private val timersURL = File(storageDir, "carrierpony-timers-${identity.hex}.json")
+
+    // Per-conversation disappearing-message timer, keyed by threadID to TTL in
+    // seconds. Absence means Off: messages fall back to defaultTTL. Synced to
+    // the user's own devices and to the peer with a "timer" control op. Shipped
+    // in 2.0.0, lost in the Sep 2026 repo reconstruction, restored in 3.2.0.
+    private val _disappearingTimers = kotlinx.coroutines.flow.MutableStateFlow<Map<String, Long>>(emptyMap())
+    val disappearingTimers: kotlinx.coroutines.flow.StateFlow<Map<String, Long>> = _disappearingTimers
 
     private val _conversations = kotlinx.coroutines.flow.MutableStateFlow<Map<String, Conversation>>(emptyMap())
     val conversations: kotlinx.coroutines.flow.StateFlow<Map<String, Conversation>> = _conversations
@@ -113,13 +141,66 @@ class ChatStore(
     private val _lastError = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
     val lastError: kotlinx.coroutines.flow.StateFlow<String?> = _lastError
 
+    /** Envelopes that never opened (usually a sender whose pairing has not finished
+     *  on this device), held locally instead of being dropped. Retried whenever the
+     *  contact list changes. The count drives the "messages waiting" banner. */
+    private val heldURL = File(storageDir, "carrierpony-held-${identity.hex}.json")
+    private val held = mutableListOf<HeldEnvelope>()
+    private val _heldCount = kotlinx.coroutines.flow.MutableStateFlow(0)
+    val heldCount: kotlinx.coroutines.flow.StateFlow<Int> = _heldCount
+    private var heldContactsSeen = -1
+
+    /** dismissed: the user closed the waiting banner while this one was held.
+     *  It stays held and is still retried; it just no longer counts in the banner. */
+    private class HeldEnvelope(val id: String, val envelope: String, val heldAt: Long, var dismissed: Boolean = false)
+
+    /** Text typed but not sent, per conversation, so it survives the lock screen,
+     *  leaving the thread and a process kill. Keyed by draftKey / groupDraftKey.
+     *  Stored like the conversations file (AtRest), one file per identity. */
+    private val draftsURL = File(storageDir, "carrierpony-drafts-${identity.hex}.json")
+    private val drafts = mutableMapOf<String, String>()
+    private var draftsSaveJob: Job? = null
+
     private val seenMessageIDs = mutableSetOf<String>()
     private var pollJob: Job? = null
     private val mutex = Mutex()
     private val sealedAddressMap = mutableMapOf<String, SealedRoute>()
     private var lastSealedWindowRefresh: Long = 0
+    // Receive addresses the relay already holds for this device (this process), so
+    // window upkeep only sends new ones instead of the whole window every 30s.
+    private val sealedRegistered = mutableSetOf<String>()
+    // Last full re-registration, which also pushes every mailbox's expiry forward.
+    private var lastSealedFullRegistration: Long = 0
+    private val sealedFullRegistrationInterval = 6L * 3600
+    // Last time we retried sending our inbound key to contacts that lack it.
+    private var lastSealedHandshake: Long = 0
+    // A high-water mark moved, so the window should slide on the next upkeep.
+    @Volatile private var sealedWindowsDirty = false
+    // Sealed envelopes that failed to open, by relay message id. Ones that keep
+    // failing are skipped on most polls so they can't crowd out new messages.
+    private val sealedFailCounts = mutableMapOf<String, Int>()
+    private var sealedPollCount = 0
+    /** Nostr events that already opened in this run of the app (see
+     *  ingestNostrEnvelope). Memory only. */
+    private val nostrOpened = HashSet<String>()
+    // Single-flight refresh: the pass running now and at most one queued follow-up.
+    private val passLock = Any()
+    private var passJob: Deferred<Unit>? = null
+    private var followJob: Deferred<Unit>? = null
 
     companion object {
+        /** The disappearing-timer choices in seconds (1h, 6h, 1d, 1w, 4w). The
+         *  picker offers these plus Off, and a peer can only set one of them. */
+        val DISAPPEARING_PRESETS: List<Long> = listOf(3_600L, 21_600L, 86_400L, 604_800L, 2_419_200L)
+
+        private const val DRAFT_SAVE_DELAY_MS = 700L
+
+        /** Draft key for a one-to-one conversation. */
+        fun draftKey(peer: Fingerprint): String = "p:" + peer.hex
+
+        /** Draft key for a group. */
+        fun groupDraftKey(groupID: String): String = "g:$groupID"
+
         /** Diagnostics sink. A no-op by default (JVM tests); the app wires it
          *  to logcat so wire-level failures are visible via
          *  `adb logcat -s CarrierPony`. */
@@ -128,6 +209,9 @@ class ChatStore(
 
     init {
         load()
+        loadHeld()
+        loadTimers()
+        loadDrafts()
     }
 
     // ── Lifecycle ──────────────────────────────────────────────────────
@@ -174,6 +258,14 @@ class ChatStore(
         sealedKeys?.purge()
         synchronized(seenMessageIDs) { seenMessageIDs.clear() }
         fileURL.delete()
+        synchronized(held) { held.clear() }
+        _heldCount.value = 0
+        heldURL.delete()
+        _disappearingTimers.value = emptyMap()
+        timersURL.delete()
+        draftsSaveJob?.cancel()
+        synchronized(drafts) { drafts.clear() }
+        draftsURL.delete()
     }
 
     fun clearError() {
@@ -189,11 +281,67 @@ class ChatStore(
     private val failedOpenCounts = mutableMapOf<String, Int>()
     private val maxOpenAttempts = 10
     private val maxPerRefresh = 50
+    private val maxHeld = 200
+    private val heldMaxAgeSeconds = 30L * 86_400
 
-    suspend fun refresh() = withContext(Dispatchers.Default) {
+    /** Fetch and open everything waiting. Single-flight: a call made while a pass is
+     *  running (a push landing mid-poll) waits for one follow-up pass instead of
+     *  starting a second concurrent one, and returns once that pass is done. */
+    suspend fun refresh() {
+        val target: Deferred<Unit> = synchronized(passLock) {
+            val queued = followJob
+            if (queued != null) return@synchronized queued
+            val running = passJob
+            if (running != null && running.isActive) {
+                val follow = scope.async(Dispatchers.Default, start = CoroutineStart.LAZY) {
+                    running.join()
+                    synchronized(passLock) { followJob = null }
+                    startPass().await()
+                }
+                followJob = follow
+                follow.start()
+                follow
+            } else {
+                startPassLocked()
+            }
+        }
+        try {
+            target.await()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            diagnostics("refresh pass failed: ${e.javaClass.simpleName}: ${e.message}", e)
+        }
+    }
+
+    private fun startPass(): Deferred<Unit> = synchronized(passLock) { startPassLocked() }
+
+    private fun startPassLocked(): Deferred<Unit> {
+        val running = passJob
+        if (running != null && running.isActive) return running
+        val pass = scope.async(Dispatchers.Default) { refreshPass() }
+        passJob = pass
+        return pass
+    }
+
+    private suspend fun refreshPass() = withContext(Dispatchers.Default) {
+        // Sealed inbox first. It is where 1:1 and group messages land, and the push
+        // that woke us was almost always for one of them, so nothing slow (pairing
+        // sweep, legacy challenge round trips, window upkeep) may run ahead of it.
+        // The address map is pure HMAC, built locally when it isn't there yet.
+        if (sealedKeys != null && sealedAddressMap.isEmpty()) sealedBuildWindows()
+        sealedPollInbox()
+
         // Complete any accepted pairing offers first, so a new contact exists
         // before their messages are opened this pass.
         try { pairingSweep?.invoke() } catch (e: Exception) { }
+        // A contact appeared since the last pass (pairing finished by the sweep,
+        // a pair-complete op, or a manual add): held envelopes may open now.
+        val contactCount = contacts().size
+        if (contactCount != heldContactsSeen) {
+            heldContactsSeen = contactCount
+            mutex.withLock { retryHeldLocked() }
+        }
         // The PGP decrypt of every inbox envelope is CPU-heavy and used to run on
         // the caller's Main dispatcher while holding the mutex across the whole
         // loop, so a backlog (e.g. after the app was offline) froze the UI for
@@ -221,7 +369,11 @@ class ChatStore(
                 } else {
                     val failures = (failedOpenCounts[item.messageId] ?: 0) + 1
                     if (failures >= maxOpenAttempts) {
-                        diagnostics("giving up on envelope ${item.messageId} after $failures failed opens", null)
+                        // Hold it locally rather than dropping it: the usual cause is a
+                        // sender whose pairing has not finished here yet, and the message
+                        // opens once it does. Acked on the relay either way.
+                        diagnostics("giving up on envelope ${item.messageId} after $failures failed opens (held=${!isGroup})", null)
+                        if (!isGroup) mutex.withLock { holdLocked(item.messageId, item.envelope) }
                         ackIDs.add(item.messageId)
                         failedOpenCounts.remove(item.messageId)
                     } else {
@@ -251,6 +403,12 @@ class ChatStore(
             // Before giving up: an un-verifiable envelope may be a self-authenticating
             // channel-subscribe from a stranger (decrypt-only, no signer to verify yet).
             if (tryChannelSubscribeLocked(envelope)) return true
+            // Or the responder of a pairing offer we created, announcing itself
+            // before this device has its key.
+            if (tryPairCompleteLocked(envelope)) return true
+            // Or someone who added this identity by its public key, asking to be
+            // added back.
+            if (tryContactRequestLocked(envelope)) return true
             // A common cause is the sender not being paired on this device, so
             // their signature can't be verified. Surface it instead of dropping
             // the message silently — and log the precise failure for wire
@@ -270,6 +428,7 @@ class ChatStore(
         }
 
         val senderIsSelf = incoming.sender == identity
+        if (!senderIsSelf) peerSeen?.invoke(incoming.sender)
         when {
             manifest.type == "group-key" -> applyGroupKeyLocked(incoming)
             senderIsSelf && manifest.type == "control" -> applyControlLocked(incoming)
@@ -377,7 +536,9 @@ class ChatStore(
         }
 
         val threadID = Threading.pairwise(identity.hex, to.fingerprint.hex)
-        val expiresAt = now + (ttl ?: defaultTTL)
+        // An explicit ttl wins; otherwise the conversation's disappearing timer;
+        // otherwise the standard default.
+        val expiresAt = now + (ttl ?: _disappearingTimers.value[threadID] ?: defaultTTL)
         val messageID = UUID.randomUUID().toString().uppercase()
         val outgoing = OutgoingMessage(threadID = threadID, text = text, attachments = attachments, expiresAt = expiresAt)
 
@@ -480,14 +641,15 @@ class ChatStore(
             }
             _conversations.value = _conversations.value - threadID
             persistLocked()
+            setDraft(draftKey(conversation.peer), "")
         }
     }
 
     /** Send a control op (e.g. "delete") to the peer over the relay, silent so
      *  it never buzzes them. */
-    private suspend fun sendControlToPeer(op: String, targetMessageID: String, to: Contact) {
+    private suspend fun sendControlToPeer(op: String, targetMessageID: String, to: Contact, ttl: Long? = null) {
         val threadID = Threading.pairwise(identity.hex, to.fingerprint.hex)
-        val body = ControlOp(op = op, targetMessageID = targetMessageID, at = now)
+        val body = ControlOp(op = op, targetMessageID = targetMessageID, at = now, ttl = ttl)
         val controlMessage = OutgoingMessage(
             threadID = threadID,
             text = null,
@@ -634,7 +796,89 @@ class ChatStore(
         when (control.op) {
             "read" -> setReadLocked(control.targetMessageID)
             "delete" -> deleteMessageLocked(control.targetMessageID)
+            "timer" -> applyTimerLocked(incoming.manifest.threadID, control.ttl)
         }
+    }
+
+    // ── Disappearing messages ──────────────────────────────────────────
+
+    /** Current disappearing TTL (seconds) for a peer's thread, or null for Off. */
+    fun disappearingTTL(peer: Fingerprint): Long? =
+        _disappearingTimers.value[Threading.pairwise(identity.hex, peer.hex)]
+
+    /** Set (or clear, with null) the disappearing-message timer for a peer's
+     *  thread. Persists locally, syncs to the user's own devices, and tells the
+     *  peer so their side uses the same timer. Applies to messages sent after
+     *  this point; existing messages keep the expiry they were sent with. */
+    suspend fun setDisappearingTimer(peer: Fingerprint, ttl: Long?) {
+        val threadID = Threading.pairwise(identity.hex, peer.hex)
+        mutex.withLock {
+            _disappearingTimers.value =
+                if (ttl == null || ttl <= 0L) _disappearingTimers.value - threadID
+                else _disappearingTimers.value + (threadID to ttl)
+            persistTimersLocked()
+        }
+        if (multiDevice) {
+            emitControl(op = "timer", targetMessageID = "", threadID = threadID, ttl = ttl ?: 0L)
+        }
+        contacts().firstOrNull { it.fingerprint == peer }?.let { contact ->
+            sendControlToPeer(op = "timer", targetMessageID = "", to = contact, ttl = ttl ?: 0L)
+        }
+    }
+
+    private fun loadTimers() {
+        val text = try {
+            timersURL.takeIf { it.exists() }?.let { AtRest.readText(it) }
+        } catch (e: Exception) {
+            null
+        } ?: return
+        try {
+            val json = JSONObject(text)
+            val map = mutableMapOf<String, Long>()
+            val keys = json.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                map[key] = json.getLong(key)
+            }
+            _disappearingTimers.value = map
+        } catch (e: Exception) {
+            // Malformed timer file: start with no timers rather than crash.
+        }
+    }
+
+    private fun persistTimersLocked() {
+        try {
+            if (_disappearingTimers.value.isEmpty()) {
+                timersURL.delete()
+                return
+            }
+            val json = JSONObject()
+            for ((k, v) in _disappearingTimers.value) json.put(k, v)
+            timersURL.parentFile?.mkdirs()
+            AtRest.writeText(timersURL, json.toString())
+        } catch (e: Exception) {
+            // Best-effort: a failed timer write must not break messaging.
+        }
+    }
+
+    /** Adopt a disappearing-timer change. A TTL of 0 (or null) means Off. Does
+     *  not re-send: this is the receiving side of the sync. */
+    private fun applyTimerLocked(threadID: String, ttl: Long?) {
+        val current = _disappearingTimers.value
+        _disappearingTimers.value =
+            if (ttl == null || ttl <= 0L) current - threadID
+            else current + (threadID to ttl)
+        persistTimersLocked()
+    }
+
+    /** A peer changed the timer for our 1:1 thread. Only a known contact can,
+     *  only for the pairwise thread with them (the manifest's threadID is not
+     *  trusted), and only to Off or one of the picker's presets. */
+    private fun applyPeerTimerLocked(incoming: IncomingMessage, ttl: Long?) {
+        if (contacts().none { it.fingerprint == incoming.sender }) return
+        val value = ttl ?: 0L
+        if (value != 0L && value !in DISAPPEARING_PRESETS) return
+        applyTimerLocked(Threading.pairwise(identity.hex, incoming.sender.hex), value)
     }
 
     // ── Profile (display name exchange) ────────────────────────────────
@@ -644,12 +888,90 @@ class ChatStore(
     suspend fun sendProfile(name: String?, to: Contact) {
         val displayName = name?.trim()?.takeIf { it.isNotEmpty() } ?: return
         val threadID = Threading.pairwise(identity.hex, to.fingerprint.hex)
-        val body = ControlOp(op = "profile", targetMessageID = "", at = now, name = displayName)
+        val body = ControlOp(op = "profile", targetMessageID = "", at = now, name = displayName, caps = PairingCaps.current)
         val controlMessage = OutgoingMessage(
             threadID = threadID,
             text = null,
             attachments = listOf(OutgoingMessage.Attachment("control", "application/json", body.encoded())),
             expiresAt = now + 86_400
+        )
+        try {
+            val messageID = UUID.randomUUID().toString().uppercase()
+            mutex.withLock { seenMessageIDs.add(messageID) }
+            val envelope = buildControl(controlMessage, to.publicKey, messageID)
+            deliverToPeer(envelope, to.fingerprint, controlMessage.expiresAt, silent = true)
+        } catch (e: Exception) {
+            _lastError.value = describe(e)
+        }
+    }
+
+    /** Tell a contact what this app supports (PairingCaps). Its own op, because
+     *  the profile op is only sent by someone who has set a display name, and an
+     *  app before 4.0 ignores an op it does not know. Returns false if it could
+     *  not be handed off, so the caller can try again later. */
+    suspend fun sendCaps(to: Contact): Boolean {
+        val threadID = Threading.pairwise(identity.hex, to.fingerprint.hex)
+        val body = ControlOp(op = "caps", targetMessageID = "", at = now, caps = PairingCaps.current)
+        val controlMessage = OutgoingMessage(
+            threadID = threadID,
+            text = null,
+            attachments = listOf(OutgoingMessage.Attachment("control", "application/json", body.encoded())),
+            expiresAt = now + defaultTTL
+        )
+        return try {
+            val messageID = UUID.randomUUID().toString().uppercase()
+            mutex.withLock { seenMessageIDs.add(messageID) }
+            val envelope = buildControl(controlMessage, to.publicKey, messageID)
+            deliverToPeer(envelope, to.fingerprint, controlMessage.expiresAt, silent = true)
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** Ask someone whose public key I added to add me back. The envelope is
+     *  encrypted to them and signed by a key they do not hold yet, so the op
+     *  carries that key; their app checks the signature against it before it
+     *  shows the request. Also carries my name, if I have set one, and what
+     *  this app supports. Throws if it could not be handed off, so the caller
+     *  can tell "not on this relay" (RelayException 404) from being offline. */
+    suspend fun sendContactRequest(name: String?, to: Contact) {
+        val mine = ownPublicKey() ?: throw IllegalStateException("no identity key")
+        val threadID = Threading.pairwise(identity.hex, to.fingerprint.hex)
+        val body = ControlOp(
+            op = "contact-request", targetMessageID = "", at = now,
+            name = name?.trim()?.takeIf { it.isNotEmpty() },
+            pubkey = mine.armored, caps = PairingCaps.current
+        )
+        val controlMessage = OutgoingMessage(
+            threadID = threadID,
+            text = null,
+            attachments = listOf(OutgoingMessage.Attachment("control", "application/json", body.encoded())),
+            expiresAt = now + defaultTTL
+        )
+        val messageID = UUID.randomUUID().toString().uppercase()
+        mutex.withLock { seenMessageIDs.add(messageID) }
+        val envelope = buildControl(controlMessage, to.publicKey, messageID)
+        // Straight to the relay by fingerprint: there is no sealed address or
+        // direct path to someone who is not a contact yet, and this is the call
+        // that can say the deposit is a contact request.
+        relay.send(envelope, to.fingerprint, controlMessage.expiresAt, silent = false, kind = "request")
+    }
+
+    /** Responder side of remote pairing: tell the offerer we accepted, carrying our
+     *  own key and the invite token. The offerer usually learns this from the relay's
+     *  pair/status record, but only while its app sweeps before that record is
+     *  gone; this op lets the offerer finish from its inbox instead. Sent before the
+     *  profile so it is processed first. */
+    suspend fun sendPairComplete(token: String, to: Contact) {
+        val mine = ownPublicKey() ?: return
+        val threadID = Threading.pairwise(identity.hex, to.fingerprint.hex)
+        val body = ControlOp(op = "pair-complete", targetMessageID = "", at = now, pubkey = mine.armored, token = token)
+        val controlMessage = OutgoingMessage(
+            threadID = threadID,
+            text = null,
+            attachments = listOf(OutgoingMessage.Attachment("control", "application/json", body.encoded())),
+            expiresAt = now + defaultTTL
         )
         try {
             val messageID = UUID.randomUUID().toString().uppercase()
@@ -676,9 +998,9 @@ class ChatStore(
         }
     }
 
-    private suspend fun emitControl(op: String, targetMessageID: String, threadID: String) {
+    private suspend fun emitControl(op: String, targetMessageID: String, threadID: String, ttl: Long? = null) {
         val selfKey = ownPublicKey() ?: return
-        val body = ControlOp(op = op, targetMessageID = targetMessageID, at = now)
+        val body = ControlOp(op = op, targetMessageID = targetMessageID, at = now, ttl = ttl)
         val controlMessage = OutgoingMessage(
             threadID = threadID,
             text = null,
@@ -729,7 +1051,9 @@ class ChatStore(
         // Broadcast-channel subscribe/unsubscribe (2.x Phase 2).
         val channelId: String? = null,
         val pubkey: String? = null,     // subscriber armored public key (channel-subscribe)
-        val token: String? = null       // optional invite token (gated channels)
+        val token: String? = null,      // optional invite token (gated channels)
+        val ttl: Long? = null,          // op == "timer": disappearing TTL in seconds, 0 = Off
+        val caps: List<String>? = null  // what the sender's app supports; on "profile" and "caps"
     ) {
         fun encoded(): ByteArray {
             val json = JSONObject()
@@ -743,6 +1067,8 @@ class ChatStore(
             if (channelId != null) json.put("channel_id", channelId)
             if (pubkey != null) json.put("pubkey", pubkey)
             if (token != null) json.put("token", token)
+            if (ttl != null) json.put("ttl", ttl)
+            if (!caps.isNullOrEmpty()) json.put("caps", PairingCaps.toJson(caps))
             return json.toString().toByteArray(Charsets.UTF_8)
         }
 
@@ -759,7 +1085,9 @@ class ChatStore(
                     candidate = json.optString("candidate").takeIf { it.isNotEmpty() },
                     channelId = json.optString("channel_id").takeIf { it.isNotEmpty() },
                     pubkey = json.optString("pubkey").takeIf { it.isNotEmpty() },
-                    token = json.optString("token").takeIf { it.isNotEmpty() }
+                    token = json.optString("token").takeIf { it.isNotEmpty() },
+                    ttl = if (json.has("ttl")) json.optLong("ttl") else null,
+                    caps = PairingCaps.fromJson(json, "caps")
                 )
             } catch (e: Exception) {
                 null
@@ -803,6 +1131,8 @@ class ChatStore(
             if (e.status == 401) {
                 sk.rotateDeviceIdentity()
                 sealedAddressMap.clear()
+                sealedRegistered.clear()
+                lastSealedFullRegistration = 0
                 try {
                     relay.sealedRegisterDevice(sk.deviceId(), sk.deviceKey(), sk.wakeToken())
                 } catch (e2: Exception) {
@@ -814,13 +1144,14 @@ class ChatStore(
         }
     }
 
+    /** Window upkeep, after the poll: slide the windows, register what's new, retry
+     *  the key handshake. Throttled, except right after a high-water mark moved. */
     private suspend fun sealedMaintain() {
         if (sealedKeys == null) return
-        if (sealedAddressMap.isEmpty() || (now - lastSealedWindowRefresh) > 30) {
-            sealedRefreshWindows()
-            lastSealedWindowRefresh = now
-        }
-        sealedPollInbox()
+        if (!(sealedAddressMap.isEmpty() || sealedWindowsDirty || (now - lastSealedWindowRefresh) > 30)) return
+        sealedWindowsDirty = false
+        lastSealedWindowRefresh = now
+        sealedRefreshWindows()
     }
 
     private suspend fun deliverToPeer(envelope: ByteArray, to: Fingerprint, expiresAt: Long, silent: Boolean) {
@@ -914,6 +1245,13 @@ class ChatStore(
      *  also arrives via the relay is filed once. */
     suspend fun ingestNostrEnvelope(mailbox: String, content: String) = withContext(Dispatchers.Default) {
         val sk = sealedKeys ?: return@withContext
+        // Nostr relays keep events and send them again on every subscribe and
+        // reconnect, and each relay sends its own copy. One that already opened
+        // is dropped here, before any decrypting. One that did not open is not
+        // remembered, so it is tried again when it next arrives.
+        val seenKey = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(content.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+        if (synchronized(nostrOpened) { seenKey in nostrOpened }) return@withContext
         val mapped = sealedAddressMap[mailbox] ?: run {
             android.util.Log.d("CPNOSTR", "INGEST mailbox=${mailbox.takeLast(8)} mapped=no")
             return@withContext
@@ -927,6 +1265,10 @@ class ChatStore(
         }
         android.util.Log.d("CPNOSTR", "INGEST mailbox=${mailbox.takeLast(8)} opened=$opened newlyFiled=$newlyFiled")
         if (opened) {
+            synchronized(nostrOpened) {
+                if (nostrOpened.size >= 5000) nostrOpened.clear()
+                nostrOpened.add(seenKey)
+            }
             when (mapped) {
                 is SealedRoute.PairRoute -> {
                     val st = sk.pair(mapped.peer.hex)
@@ -967,24 +1309,20 @@ class ChatStore(
         sealedPollInbox()
     }
 
-    private suspend fun sealedRefreshWindows() {
-        val sk = sealedKeys ?: return
+    /** Make sure every contact has per-pair state and build the address map for the
+     *  current receive windows. No network: HMACs only, cheap enough to run before
+     *  the first poll. Returns the registration batch for those windows. */
+    private fun sealedBuildWindows(): JSONArray {
+        val batch = JSONArray()
+        val sk = sealedKeys ?: return batch
         val window = 64L
         val expiresAt = now + defaultTTL
-        val batch = JSONArray()
         val map = mutableMapOf<String, SealedRoute>()
 
         for (contact in contacts()) {
             if (contact.fingerprint == DemoMode.fingerprint) continue
-            var st = sk.pair(contact.fingerprint.hex)
-                ?: SealedPairState(sk.newPairKey(), null, 0, 0, false)
-            if (!st.sharedMine) {
-                if (sealedSendMyKey(st.myInboundKey, contact)) {
-                    st = SealedPairState(st.myInboundKey, st.peerInboundKey, st.sendCounter, st.receiveHigh, true)
-                }
-            }
-            sk.setPair(contact.fingerprint.hex, st)
-
+            val st = sk.pair(contact.fingerprint.hex)
+                ?: SealedPairState(sk.newPairKey(), null, 0, 0, false).also { sk.setPair(contact.fingerprint.hex, it) }
             val low = if (st.receiveHigh > window) st.receiveHigh - window else 0L
             val high = st.receiveHigh + window
             var m = low
@@ -1003,9 +1341,10 @@ class ChatStore(
             for ((groupID, group) in _groups.value) {
                 val secret = gk.key(groupID, group.epoch) ?: continue
                 val epochKey = secret.encoded
-                var gst = sk.group(groupID) ?: SealedGroupState(group.epoch, mutableMapOf(), mutableMapOf())
+                val stored = sk.group(groupID)
+                var gst = stored ?: SealedGroupState(group.epoch, mutableMapOf(), mutableMapOf())
                 if (gst.epoch != group.epoch) gst = SealedGroupState(group.epoch, mutableMapOf(), mutableMapOf())
-                sk.setGroup(groupID, gst)
+                if (stored == null || stored.epoch != group.epoch) sk.setGroup(groupID, gst)
                 for (member in group.members) {
                     if (member.fingerprint == identity) continue
                     val hw = gst.recvHighs[member.fingerprint.hex] ?: 0L
@@ -1023,20 +1362,61 @@ class ChatStore(
         }
         sealedAddressMap.clear()
         sealedAddressMap.putAll(map)
-        nostrSubscribe?.invoke(map.keys.toList())
+        return batch
+    }
 
+    /** Window upkeep: rebuild the map, share our inbound key with contacts that lack
+     *  it (throttled), and register only addresses the relay doesn't hold yet. A full
+     *  re-registration runs every few hours to keep mailbox expiries fresh. */
+    private suspend fun sealedRefreshWindows() {
+        val sk = sealedKeys ?: return
+        val batch = sealedBuildWindows()
+        nostrSubscribe?.invoke(sealedAddressMap.keys.toList())
+
+        if (now - lastSealedHandshake > 30) {
+            lastSealedHandshake = now
+            for (contact in contacts()) {
+                if (contact.fingerprint == DemoMode.fingerprint) continue
+                val st = sk.pair(contact.fingerprint.hex) ?: continue
+                if (st.sharedMine) continue
+                if (sealedSendMyKey(st.myInboundKey, contact)) {
+                    // Re-read after the send so a counter bump made meanwhile is kept.
+                    val latest = sk.pair(contact.fingerprint.hex) ?: st
+                    sk.setPair(contact.fingerprint.hex, SealedPairState(latest.myInboundKey, latest.peerInboundKey, latest.sendCounter, latest.receiveHigh, true))
+                }
+            }
+        }
+
+        val full = now - lastSealedFullRegistration > sealedFullRegistrationInterval
+        val pending = ArrayList<JSONObject>()
+        for (k in 0 until batch.length()) {
+            val item = batch.getJSONObject(k)
+            if (full || item.getString("mailbox") !in sealedRegistered) pending.add(item)
+        }
+        if (pending.isEmpty()) return
+        android.util.Log.d("CPSEAL", "REG pending=${pending.size} full=$full")
+        val registered = mutableListOf<String>()
+        var allOK = true
         var i = 0
-        while (i < batch.length()) {
+        while (i < pending.size) {
+            val end = minOf(i + 500, pending.size)
             val chunk = JSONArray()
-            var j = i
-            val end = minOf(i + 500, batch.length())
-            while (j < end) { chunk.put(batch.getJSONObject(j)); j++ }
+            for (j in i until end) chunk.put(pending[j])
             try {
                 relay.sealedRegisterMailboxes(sk.deviceId(), sk.deviceKey(), chunk)
+                for (j in i until end) registered.add(pending[j].getString("mailbox"))
             } catch (e: Exception) {
+                allOK = false
                 break
             }
-            i += 500
+            i = end
+        }
+        if (full && allOK) {
+            sealedRegistered.clear()
+            sealedRegistered.addAll(registered)
+            lastSealedFullRegistration = now
+        } else {
+            sealedRegistered.addAll(registered)
         }
     }
 
@@ -1062,12 +1442,22 @@ class ChatStore(
 
     private suspend fun sealedPollInbox() {
         val sk = sealedKeys ?: return
+        // Envelopes that failed to open 3+ times are left out of most polls (every
+        // 12th poll retries them), so a stuck backlog can't keep new messages behind it.
+        sealedPollCount += 1
+        val retryAll = sealedPollCount % 12 == 0
+        val skip = if (retryAll) emptyList() else synchronized(sealedFailCounts) {
+            sealedFailCounts.filter { it.value >= 3 }.keys.take(200)
+        }
         try {
-            val messages = relay.sealedInbox(sk.deviceId(), sk.deviceKey()).take(maxPerRefresh)
+            val messages = relay.sealedInbox(sk.deviceId(), sk.deviceKey(), skip).take(maxPerRefresh)
             val ackIDs = mutableListOf<String>()
             for (item in messages) {
+                // The relay only stores to mailboxes registered to this device, so an
+                // address outside the current map (an older window, a pre-resync key,
+                // a previous group epoch) is still ours: open it rather than leaving it
+                // unacked until it expires. Only the high-water bump needs a route.
                 val mapped = sealedAddressMap[item.mailbox]
-                if (mapped == null) { yield(); continue }
                 val envelope = try {
                     Base64.Default.decode(item.envelope)
                 } catch (e: Exception) {
@@ -1077,31 +1467,41 @@ class ChatStore(
                 val opened = mutex.withLock {
                     if (isGroup) handleGroupLocked(envelope.copyOfRange(groupMagic.size, envelope.size)) else handleLocked(envelope)
                 }
-                if (opened) {
-                    ackIDs.add(item.messageId)
-                    when (mapped) {
-                        is SealedRoute.PairRoute -> {
-                            val st = sk.pair(mapped.peer.hex)
-                            if (st != null && mapped.counter > st.receiveHigh) {
-                                sk.setPair(mapped.peer.hex, SealedPairState(st.myInboundKey, st.peerInboundKey, st.sendCounter, mapped.counter, st.sharedMine))
-                            }
+                if (!opened) {
+                    synchronized(sealedFailCounts) { sealedFailCounts[item.messageId] = (sealedFailCounts[item.messageId] ?: 0) + 1 }
+                    yield()
+                    continue
+                }
+                ackIDs.add(item.messageId)
+                synchronized(sealedFailCounts) { sealedFailCounts.remove(item.messageId) }
+                when (mapped) {
+                    is SealedRoute.PairRoute -> {
+                        val st = sk.pair(mapped.peer.hex)
+                        if (st != null && mapped.counter > st.receiveHigh) {
+                            sk.setPair(mapped.peer.hex, SealedPairState(st.myInboundKey, st.peerInboundKey, st.sendCounter, mapped.counter, st.sharedMine))
+                            sealedWindowsDirty = true
                         }
-                        is SealedRoute.GroupRoute -> {
-                            val gst = sk.group(mapped.groupID)
-                            if (gst != null) {
-                                val cur = gst.recvHighs[mapped.sender.hex] ?: 0L
-                                if (mapped.counter > cur) {
-                                    gst.recvHighs[mapped.sender.hex] = mapped.counter
-                                    sk.setGroup(mapped.groupID, gst)
-                                }
+                    }
+                    is SealedRoute.GroupRoute -> {
+                        val gst = sk.group(mapped.groupID)
+                        if (gst != null) {
+                            val cur = gst.recvHighs[mapped.sender.hex] ?: 0L
+                            if (mapped.counter > cur) {
+                                gst.recvHighs[mapped.sender.hex] = mapped.counter
+                                sk.setGroup(mapped.groupID, gst)
+                                sealedWindowsDirty = true
                             }
                         }
                     }
+                    null -> android.util.Log.d("CPSEAL", "RX unmapped mbox=${item.mailbox.takeLast(6)}, opened anyway")
                 }
                 yield()
             }
             if (ackIDs.isNotEmpty()) {
                 relay.sealedAck(sk.deviceId(), sk.deviceKey(), ackIDs)
+            }
+            synchronized(sealedFailCounts) {
+                if (sealedFailCounts.size > 500) sealedFailCounts.entries.removeAll { it.value < 3 }
             }
         } catch (e: Exception) {
             // best-effort; a sealed failure must not break legacy delivery
@@ -1110,7 +1510,14 @@ class ChatStore(
 
     private fun applyPeerControlLocked(incoming: IncomingMessage) {
         val control = controlPayload(incoming) ?: return
+        // Whatever the op, a peer that states what its app supports is believed:
+        // the envelope was signed by them. The latest statement wins.
+        control.caps?.let { updatePeerCaps(incoming.sender, it) }
         when (control.op) {
+            "caps" -> Unit
+            // From someone who is already a contact there is nothing to ask:
+            // both sides have each other. Their caps were taken above.
+            "contact-request" -> Unit
             "mailbox-key" -> {
                 val b64 = control.mailboxKey ?: return
                 val key = try { Base64.Default.decode(b64) } catch (e: Exception) { return }
@@ -1136,6 +1543,7 @@ class ChatStore(
             }
             "webrtc-offer", "webrtc-answer", "webrtc-ice" ->
                 onSignal?.invoke(incoming.sender.hex, control.op, control.sdp, control.candidate)
+            "timer" -> applyPeerTimerLocked(incoming, control.ttl)
             else -> applyContactProfileLocked(incoming)
         }
     }
@@ -1157,12 +1565,21 @@ class ChatStore(
         return ChannelInvite.create(groupID, identity, mine.armored, token, group.name).encoded()
     }
 
+    /** True when this identity is v6 and the channel's owner is on an app from
+     *  before 4.0, which could neither read the subscribe request nor be read by
+     *  a v6 subscriber. Screens ask this first so they can say why. */
+    fun channelOwnerNeedsUpdate(invite: ChannelInvite): Boolean {
+        val owner = invite.adminFingerprint ?: return false
+        return !PairingCaps.canPair(identity, owner, invite.caps)
+    }
+
     /** Subscriber side: subscribe from an invite. Adds the admin as a contact so
      *  we can verify the posts it sends back, then seals a channel-subscribe to
      *  it. The channel appears once the admin returns its key. */
     suspend fun subscribeToChannel(invite: ChannelInvite): Boolean {
         val admin = PairingSupport.consistentContact(invite.f, invite.k, TrustLevel.UNVERIFIED) ?: return false
         if (admin.fingerprint == identity) return false
+        if (channelOwnerNeedsUpdate(invite)) return false
         // Only add the admin if we do not already know them; never overwrite an
         // existing contact (that renames the existing conversation).
         if (contacts().none { it.fingerprint == admin.fingerprint }) addContact(admin)
@@ -1215,6 +1632,7 @@ class ChatStore(
             _groups.value = _groups.value - groupID
             _groupMessages.value = _groupMessages.value - groupID
             persistLocked()
+            setDraft(groupDraftKey(groupID), "")
         }
     }
 
@@ -1237,6 +1655,197 @@ class ChatStore(
         applyChannelSubscribeLocked(channelId, subFpr, pubkey, op.token)
         seenMessageIDs.add(manifest.messageID)
         return true
+    }
+
+    /** Decrypt-only bootstrap for a pairing offer's responder. The envelope is
+     *  encrypted to us but signed by a key we do not hold yet; the payload carries
+     *  that key and the invite token. AppModel adds the contact only if the token is
+     *  one this identity issued and the key hashes to a valid fingerprint, the same
+     *  trust-on-first-use the relay's pair/status path gives. An op whose token we
+     *  never issued is consumed, since it can never open. */
+    private fun tryPairCompleteLocked(envelope: ByteArray): Boolean {
+        val container = try { crypto.decryptOnly(envelope) } catch (e: Exception) { return false }
+        val decoded = try { CPN1.decode(container) } catch (e: Exception) { return false }
+        val manifest = try { Manifest.decode(decoded.manifest) } catch (e: Exception) { return false }
+        if (manifest.type != "control") return false
+        val part = decoded.parts.firstOrNull() ?: return false
+        val op = ControlOp.decode(part) ?: return false
+        if (op.op != "pair-complete") return false
+        if (seenMessageIDs.contains(manifest.messageID)) return true
+        seenMessageIDs.add(manifest.messageID)
+        val token = op.token ?: return true
+        val pubkey = op.pubkey ?: return true
+        val matched = try { pairComplete?.invoke(token, pubkey) ?: false } catch (e: Exception) { false }
+        diagnostics("pair-complete token=${token.takeLast(6)} matched=$matched", null)
+        if (matched) {
+            lastSealedWindowRefresh = 0
+            retryHeldLocked()
+        }
+        return true
+    }
+
+    /** A contact request from someone this device does not know: they added
+     *  my public key and ask to be added back. The envelope is encrypted to me
+     *  and signed by a key I do not hold, so the op carries that key. Unlike the
+     *  two bootstraps above, the op is believed only if the envelope's signature
+     *  verifies under the key it carries; otherwise anyone could send a request
+     *  that carries somebody else's key and name. Returns true when the envelope
+     *  is dealt with for good (kept as a request, or never going to be one this
+     *  app accepts), false to leave it held. */
+    private fun tryContactRequestLocked(envelope: ByteArray): Boolean {
+        val keep = contactRequest ?: return false
+        val container = try { crypto.decryptOnly(envelope) } catch (e: Exception) { return false }
+        val decoded = try { CPN1.decode(container) } catch (e: Exception) { return false }
+        val manifest = try { Manifest.decode(decoded.manifest) } catch (e: Exception) { return false }
+        if (manifest.type != "control") return false
+        val part = decoded.parts.firstOrNull() ?: return false
+        val op = ControlOp.decode(part) ?: return false
+        if (op.op != "contact-request") return false
+        if (seenMessageIDs.contains(manifest.messageID)) return true
+        seenMessageIDs.add(manifest.messageID)
+        if (manifest.expiresAt <= now) return true
+        val pubkey = op.pubkey ?: return true
+        val key = com.carrierpony.core.CPContactKey.inspect(pubkey) as? com.carrierpony.core.CPContactKey.Result.Usable
+            ?: return true
+        val sender = Fingerprint.from(key.fingerprint) ?: return true
+        if (sender == identity) return true
+        val signer = PublicKey(sender, key.armoredPublicKey)
+        val verified = try { crypto.decryptAndVerify(envelope, signer) } catch (e: Exception) { null }
+        if (verified == null || verified.sender != sender) {
+            diagnostics("contact-request from=${sender.hex.takeLast(8)} refused: not signed by the key it carries", null)
+            return true
+        }
+        val kept = try { keep(sender, key.armoredPublicKey, op.name, op.caps) } catch (e: Exception) { false }
+        diagnostics("contact-request from=${sender.hex.takeLast(8)} kept=$kept", null)
+        return true
+    }
+
+    // ── Drafts ───────────────────────────────────────────────────────
+
+    /** The unsent text for a conversation, or "" when there is none. */
+    fun draft(key: String): String = synchronized(drafts) { drafts[key] ?: "" }
+
+    /** Remember the unsent text for a conversation. An empty text removes it.
+     *  Written to disk shortly after typing stops; saveDraftsNow() writes at once. */
+    fun setDraft(key: String, text: String) {
+        val changed = synchronized(drafts) {
+            if (text.isEmpty()) drafts.remove(key) != null
+            else if (drafts[key] == text) false
+            else { drafts[key] = text; true }
+        }
+        if (!changed) return
+        draftsSaveJob?.cancel()
+        draftsSaveJob = scope.launch(Dispatchers.IO) {
+            delay(DRAFT_SAVE_DELAY_MS)
+            persistDrafts()
+        }
+    }
+
+    /** Write drafts to disk now. Called when a thread closes and when the app
+     *  goes to the background, so a kill right after loses nothing. */
+    fun saveDraftsNow() {
+        val waiting = draftsSaveJob ?: return
+        if (!waiting.isActive) return
+        waiting.cancel()
+        persistDrafts()
+    }
+
+    private fun persistDrafts() {
+        synchronized(draftsURL) {
+            val json = JSONObject()
+            synchronized(drafts) { for ((k, v) in drafts) json.put(k, v) }
+            try {
+                if (json.length() == 0) draftsURL.delete()
+                else { draftsURL.parentFile?.mkdirs(); AtRest.writeText(draftsURL, json.toString()) }
+            } catch (e: Exception) { }
+        }
+    }
+
+    private fun loadDrafts() {
+        val text = try { draftsURL.takeIf { it.exists() }?.let { AtRest.readText(it) } } catch (e: Exception) { null } ?: return
+        try {
+            val json = JSONObject(text)
+            synchronized(drafts) {
+                drafts.clear()
+                val keys = json.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val value = json.optString(key)
+                    if (value.isNotEmpty()) drafts[key] = value
+                }
+            }
+        } catch (e: Exception) { }
+    }
+
+    // ── Held envelopes ─────────────────────────────────────────────────
+
+    private fun holdLocked(id: String, envelopeB64: String) {
+        synchronized(held) {
+            if (held.any { it.id == id }) return
+            held.add(HeldEnvelope(id, envelopeB64, now))
+            while (held.size > maxHeld) held.removeAt(0)
+            _heldCount.value = held.count { !it.dismissed }
+        }
+        persistHeld()
+    }
+
+    /** Hide the waiting banner for the envelopes held right now. They stay held
+     *  and still open by themselves if pairing finishes. The banner comes back
+     *  only when another envelope is held. */
+    fun dismissHeld() {
+        synchronized(held) {
+            for (h in held) h.dismissed = true
+            _heldCount.value = 0
+        }
+        persistHeld()
+    }
+
+    /** Try every held envelope again; drop the ones that open or have aged out. */
+    private fun retryHeldLocked() {
+        val snapshot = synchronized(held) { held.toList() }
+        if (snapshot.isEmpty()) return
+        val cutoff = now - heldMaxAgeSeconds
+        val done = mutableSetOf<String>()
+        for (h in snapshot) {
+            if (h.heldAt < cutoff) { done.add(h.id); continue }
+            val bytes = try { Base64.Default.decode(h.envelope) } catch (e: Exception) { done.add(h.id); continue }
+            val opened = try { handleLocked(bytes) } catch (e: Exception) { false }
+            if (opened) done.add(h.id)
+        }
+        if (done.isEmpty()) return
+        synchronized(held) {
+            held.removeAll { it.id in done }
+            _heldCount.value = held.count { !it.dismissed }
+        }
+        _lastError.value = null
+        persistHeld()
+        persistLocked()
+    }
+
+    private fun persistHeld() {
+        val arr = JSONArray()
+        synchronized(held) {
+            for (h in held) arr.put(JSONObject().put("id", h.id).put("envelope", h.envelope).put("heldAt", h.heldAt).put("dismissed", h.dismissed))
+        }
+        try {
+            if (arr.length() == 0) heldURL.delete()
+            else { heldURL.parentFile?.mkdirs(); AtRest.writeText(heldURL, arr.toString()) }
+        } catch (e: Exception) { }
+    }
+
+    private fun loadHeld() {
+        val text = try { heldURL.takeIf { it.exists() }?.let { AtRest.readText(it) } } catch (e: Exception) { null } ?: return
+        try {
+            val arr = JSONArray(text)
+            synchronized(held) {
+                held.clear()
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    held.add(HeldEnvelope(o.getString("id"), o.getString("envelope"), o.optLong("heldAt", now), o.optBoolean("dismissed", false)))
+                }
+                _heldCount.value = held.count { !it.dismissed }
+            }
+        } catch (e: Exception) { }
     }
 
     /** Admin auto-accept: add the subscriber (non-admin) and send it the admins-only
@@ -1342,12 +1951,26 @@ class ChatStore(
     private fun pruneExpiredLocked() {
         val cutoff = now
         var updated = _conversations.value
+        var changed = false
         for ((threadID, conversation) in updated) {
-            val kept = conversation.messages.filter { it.expiresAt > cutoff }
-            if (kept.size != conversation.messages.size) {
-                updated = updated + (threadID to conversation.copy(messages = kept))
+            val expired = conversation.messages.filter { it.expiresAt <= cutoff }
+            if (expired.isEmpty()) continue
+            changed = true
+            // A disappearing message must take its attachment files with it, or
+            // the "disappeared" bytes linger on disk.
+            for (message in expired) {
+                for (attachment in message.attachments) {
+                    AttachmentStore.delete(attachment.localPath)
+                }
             }
+            updated = updated + (threadID to conversation.copy(
+                messages = conversation.messages.filter { it.expiresAt > cutoff }
+            ))
         }
+        // Runs on every poll. Rewriting the whole history file every 5 seconds when
+        // nothing expired was wasted CPU and battery (off the UI thread here, unlike
+        // iOS where the same write stalled the UI).
+        if (!changed) return
         _conversations.value = updated
         persistLocked()
     }
@@ -1387,9 +2010,32 @@ class ChatStore(
 
     /** Create a group, generate the epoch-0 key, and distribute the key + roster
      *  to every member. The creator is the first admin. */
-    suspend fun createGroup(name: String, members: List<Contact>) {
-        val gk = groupKeys ?: return
-        val mine = ownPublicKey() ?: return
+    /** The names of the roster's members who must update to 4.0 before it can be
+     *  a group (GroupRules). Empty when the roster is fine. */
+    private fun rosterNeedingUpdate(roster: List<GroupMember>): List<String> {
+        val known = contacts().associateBy { it.fingerprint }
+        val members = roster.map { member ->
+            if (member.fingerprint == identity) {
+                GroupRules.Member(identity, PairingCaps.current, "")
+            } else {
+                val contact = known[member.fingerprint]
+                val label = contact?.displayName ?: member.name ?: member.fingerprint.hex.takeLast(8)
+                GroupRules.Member(member.fingerprint, contact?.caps, label)
+            }
+        }
+        return GroupRules.needingUpdate(members).map { it.label }
+    }
+
+    /** Create a group. Returns the names of anyone who must update first, in
+     *  which case nothing was created; an empty list means it went ahead. */
+    suspend fun createGroup(name: String, members: List<Contact>): List<String> {
+        val blocked = rosterNeedingUpdate(
+            listOf(GroupMember(identity, "", null, true)) +
+                members.map { GroupMember(it.fingerprint, it.publicKey.armored, it.name, false) }
+        )
+        if (blocked.isNotEmpty()) return blocked
+        val gk = groupKeys ?: return emptyList()
+        val mine = ownPublicKey() ?: return emptyList()
         val roster = mutableListOf(GroupMember(identity, mine.armored, contactName(identity), true))
         for (c in members) roster.add(GroupMember(c.fingerprint, c.publicKey.armored, c.name, false))
         val groupID = ChatGroup.newID()
@@ -1406,6 +2052,7 @@ class ChatStore(
         // to an unregistered mailbox, which the relay accepts and drops.
         lastSealedWindowRefresh = 0
         distributeGroupKey(group, key)
+        return emptyList()
     }
 
     /** Create a broadcast channel: like a group, but the creator is the sole admin
@@ -1455,16 +2102,20 @@ class ChatStore(
         for (c in additions) sendGroupKey(payload, c.publicKey, c.fingerprint)
     }
 
-    /** Admin only: add paired contacts, rekey, and redistribute to all. */
-    suspend fun addMembers(contacts: List<Contact>, groupID: String) {
-        val gk = groupKeys ?: return
-        val group = _groups.value[groupID] ?: return
-        if (!group.isAdmin(identity)) return
+    /** Admin only: add paired contacts, rekey, and redistribute to all. Returns
+     *  the names of anyone, already in the group or being added, who must update
+     *  first, in which case nothing changed; an empty list means it went ahead. */
+    suspend fun addMembers(contacts: List<Contact>, groupID: String): List<String> {
+        val group = _groups.value[groupID] ?: return emptyList()
+        if (!group.isAdmin(identity)) return emptyList()
         val present = group.members.map { it.fingerprint.hex }.toSet()
         val additions = contacts
             .filter { it.fingerprint.hex !in present }
             .map { GroupMember(it.fingerprint, it.publicKey.armored, it.name, false) }
-        if (additions.isEmpty()) return
+        if (additions.isEmpty()) return emptyList()
+        val blocked = rosterNeedingUpdate(group.members + additions)
+        if (blocked.isNotEmpty()) return blocked
+        val gk = groupKeys ?: return emptyList()
         val newEpoch = group.epoch + 1
         val updated = group.copy(members = group.members + additions, epoch = newEpoch)
         val key = gk.newKey()
@@ -1475,6 +2126,7 @@ class ChatStore(
         }
         lastSealedWindowRefresh = 0
         distributeGroupKey(updated, key)
+        return emptyList()
     }
 
     /** Admin only: remove a member (not yourself), rekey, and redistribute to the
@@ -1533,6 +2185,7 @@ class ChatStore(
             _groups.value = _groups.value - groupID
             _groupMessages.value = _groupMessages.value - groupID
             persistLocked()
+            setDraft(groupDraftKey(groupID), "")
         }
     }
 
@@ -1659,6 +2312,14 @@ class ChatStore(
             android.util.Log.d("CPCHAN", "send group=${groupID.takeLast(8)} isChannel=${group.isChannel} recipients=${recipients.size}")
             for (recipient in recipients) {
                 val silent = recipient == identity
+                // A member not yet known to be listening on its group address gets the
+                // message by the per-contact path instead (GroupDelivery). Decided before
+                // a group address is taken, so none is used up on a member who cannot be
+                // listening. My own other devices are left as they were.
+                if (recipient != identity && groupMemberUsesPeerPath(groupID, group.epoch, recipient)) {
+                    try { deliverToPeer(payload, recipient, expiresAt, silent) } catch (e: Exception) { _lastError.value = describe(e) }
+                    continue
+                }
                 val address = sealedGroupSendAddress(groupID, group.epoch, recipient)
                 if (address != null) {
                     // The relay is authoritative, but Nostr and the direct transports
@@ -1731,6 +2392,9 @@ class ChatStore(
         val (sender, container) = opened
         val decoded = try { CPN1.decode(container) } catch (e: Exception) { diagnostics("group CPN1 decode failed for $groupID: ${e.message}", e); return true }
         val manifest = try { Manifest.decode(decoded.manifest) } catch (e: Exception) { diagnostics("group manifest decode failed for $groupID: ${e.message}", e); return true }
+        // A message from a member in the current epoch shows they hold its key and are
+        // listening, so later messages to them need only the group address.
+        if (sender != identity && manifest.epoch == group.epoch) noteGroupMemberHeard(groupID, group.epoch, sender)
         if (seenMessageIDs.contains(manifest.messageID)) return true
         if (manifest.expiresAt <= now) { seenMessageIDs.add(manifest.messageID); return true }
         android.util.Log.d("CPCHAN", "msg-recv group=${groupID.takeLast(8)} isChannel=${group.isChannel} from=${sender.hex.takeLast(8)} adminOK=${group.isAdmin(sender)}")
@@ -1761,6 +2425,26 @@ class ChatStore(
         seenMessageIDs.add(manifest.messageID)
         appendGroupMessageLocked(message, groupID)
         return true
+    }
+
+    /** Whether a group message to [member] goes by the per-contact path for now,
+     *  recording when I first sent to them in this epoch. False when sealed
+     *  delivery is not set up at all, which leaves the older behaviour in place. */
+    private fun groupMemberUsesPeerPath(groupID: String, epoch: Int, member: Fingerprint): Boolean {
+        val sk = sealedKeys ?: return false
+        val state = sk.group(groupID)?.takeIf { it.epoch == epoch } ?: SealedGroupState(epoch, mutableMapOf(), mutableMapOf())
+        if (!GroupDelivery.usePeerPath(state, member.hex, now)) return false
+        if (member.hex !in state.since) {
+            state.since[member.hex] = now
+            sk.setGroup(groupID, state)
+        }
+        return true
+    }
+
+    private fun noteGroupMemberHeard(groupID: String, epoch: Int, member: Fingerprint) {
+        val sk = sealedKeys ?: return
+        val state = sk.group(groupID)?.takeIf { it.epoch == epoch } ?: SealedGroupState(epoch, mutableMapOf(), mutableMapOf())
+        if (state.heard.add(member.hex)) sk.setGroup(groupID, state)
     }
 
     private fun appendGroupMessageLocked(message: ChatMessage, groupID: String) {

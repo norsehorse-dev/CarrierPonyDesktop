@@ -51,7 +51,9 @@ class RelayClient(
 
     // ── Messaging ──────────────────────────────────────────────────────
 
-    suspend fun send(envelope: ByteArray, to: Fingerprint, expiresAt: Long, silent: Boolean = false): SendResponse {
+    suspend fun send(
+        envelope: ByteArray, to: Fingerprint, expiresAt: Long, silent: Boolean = false, kind: String? = null
+    ): SendResponse {
         val body = authBody()
         body.put("to_fpr", to.hex)
         body.put("envelope", Base64.Default.encode(envelope))
@@ -60,6 +62,10 @@ class RelayClient(
         // (no alert), so read receipts, profile syncs and multi-device echoes
         // don't buzz the recipient. Real messages leave this false.
         if (silent) body.put("silent", true)
+        // "request" marks a contact request, so the relay can word the push for
+        // it. The relay learns nothing else from it: this route already shows it
+        // who is writing to whom. A relay that does not know the field ignores it.
+        if (kind != null) body.put("kind", kind)
         return SendResponse.from(post("/v1/send", body))
     }
 
@@ -179,12 +185,16 @@ class RelayClient(
         post("/v1/sealed/send", body)
     }
 
-    suspend fun sealedInbox(sealedDeviceId: String, deviceKey: String): List<SealedInboxMessage> {
+    /** [skip] lists relay message ids to leave out (envelopes that keep failing to
+     *  open), so they can't crowd new ones out of a size-capped answer. A relay that
+     *  predates it ignores the field. */
+    suspend fun sealedInbox(sealedDeviceId: String, deviceKey: String, skip: List<String> = emptyList()): List<SealedInboxMessage> {
         val ts = System.currentTimeMillis() / 1000
         val body = JSONObject()
         body.put("device_id", sealedDeviceId)
         body.put("ts", ts)
         body.put("auth", MailboxCrypto.deviceAuth(deviceKey, "inbox", sealedDeviceId, ts))
+        if (skip.isNotEmpty()) body.put("skip", JSONArray(skip))
         val response = post("/v1/sealed/inbox", body)
         val array = response.getJSONArray("messages")
         return (0 until array.length()).map { SealedInboxMessage.from(array.getJSONObject(it)) }

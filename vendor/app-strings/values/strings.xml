@@ -4,6 +4,8 @@
     <string name="lock_title">CarrierPony is locked</string>
     <string name="lock_body">Unlock with your fingerprint, face, or device credential.</string>
     <string name="lock_unlock">Unlock</string>
+    <string name="lock_dropped_title">Nothing was saved</string>
+    <string name="lock_dropped_body">The system dialog was open for more than two minutes, so App Lock came on and CarrierPony didn\'t use what you picked. Nothing was saved or attached. Please try again.</string>
     <string name="common_cancel">Cancel</string>
     <string name="common_done">Done</string>
     <string name="common_back">Back</string>
@@ -38,6 +40,17 @@
     <string name="inbox_delete_conversation">Delete conversation</string>
     <string name="chat_delete_for_me">Delete for me</string>
     <string name="chat_delete_for_everyone">Delete for everyone</string>
+    <string name="chat_disappearing_title">Disappearing messages</string>
+    <string name="chat_disappearing_body">New messages in this conversation delete themselves after the time you choose. Existing messages keep their own timer.</string>
+    <string name="chat_disappearing_off">Off</string>
+    <string name="chat_disappearing_1h">1 hour</string>
+    <string name="chat_disappearing_6h">6 hours</string>
+    <string name="chat_disappearing_1d">1 day</string>
+    <string name="chat_disappearing_1w">1 week</string>
+    <string name="chat_disappearing_4w">4 weeks</string>
+    <string name="chat_disappearing_active">Disappearing: %1$s</string>
+    <string name="chat_disappearing_on">On</string>
+    <string name="chat_attachment_too_large">%1$s is too large to send. The limit is %2$d MB.</string>
     <string name="chat_clear_history">Clear chat history</string>
     <string name="chat_clear_history_title">Clear this chat\'s history?</string>
     <string name="chat_clear_history_body">Deletes every message in this chat on this device. The contact stays paired.</string>
@@ -85,6 +98,9 @@
     <string name="group_empty">No messages yet. Say hello to the group.</string>
     <string name="group_rename">Rename group</string>
     <string name="group_add_members">Add members</string>
+    <string name="group_needs_update_title">Update needed first</string>
+    <string name="group_needs_update_body">This group would include someone with a new 4.0 identity, which older versions of CarrierPony can\'t see. Ask these people to update to version 4.0 or later: %1$s. If they already have, try again once they\'ve been online.</string>
+    <string name="channel_needs_update">This channel\'s admin is on an older CarrierPony. Ask them to update to version 4.0 or later, then subscribe again.</string>
     <string name="group_admin">Admin</string>
     <string name="group_remove">Remove</string>
     <string name="group_add">Add</string>
@@ -95,7 +111,7 @@
     <string name="group_member_one">1 member</string>
     <string name="group_member_many">%d members</string>
     <string name="export_failed">Couldn\'t create the export.</string>
-    <string name="inbox_you_prefix">You: </string>
+    <string name="inbox_you_prefix">"You: "</string>
     <string name="inbox_no_messages">No messages yet</string>
     <string name="inbox_attachment_fallback">Message</string>
     <string name="inbox_notifications_off">Notifications are off, so you won\'t see alerts for new messages.</string>
@@ -123,8 +139,8 @@
     <string name="files_pick">Pick the files</string>
     <string name="files_sending">Encrypting and sending…</string>
     <string name="files_pair_first">Pair with someone to send them a file.</string>
-    <string name="files_from">From </string>
-    <string name="files_to">To </string>
+    <string name="files_from">"From "</string>
+    <string name="files_to">"To "</string>
     <string name="settings_title">Settings</string>
     <string name="settings_account">Account</string>
     <string name="settings_edit_profile">Edit Profile</string>
@@ -133,6 +149,17 @@
     <string name="settings_restore">Restore from Backup</string>
     <string name="settings_import_key">Import a Key</string>
     <string name="settings_security">Security</string>
+    <string name="settings_this_account">This account</string>
+    <string name="settings_edit_profile_hint">The name people see when you pair or message them</string>
+    <string name="settings_pair_with_hint">Add a contact in person, by invite, or by public key</string>
+    <string name="settings_backup_hint">Save an encrypted copy of your identity</string>
+    <string name="settings_restore_hint">Bring an identity back from a backup</string>
+    <string name="settings_import_key_hint">Use an OpenPGP key you already have</string>
+    <string name="settings_app_lock_hint">Unlock the app with your fingerprint or face</string>
+    <string name="settings_send_feedback_hint">Opens your email app</string>
+    <string name="settings_reset_onboarding_hint">Show the first-run setup again. Nothing is erased.</string>
+    <string name="settings_sign_out_hint">Remove this identity and its keys from this device</string>
+    <string name="settings_reset_app_hint">Erase your identity, contacts, messages, files and settings</string>
     <string name="settings_app_lock">App Lock</string>
     <string name="settings_language">Language</string>
     <string name="settings_more_apps">More Pony apps</string>
@@ -228,6 +255,35 @@
     <string name="pair_demo_needs_identity">Create an identity first, then try the demo code again.</string>
     <string name="pair_couldnt_pair_invite">Couldn\'t pair. Check the invite and your connection.</string>
     <string name="pair_couldnt_pair">Couldn\'t pair. Check your connection and try again.</string>
+    <string name="pair_peer_needs_update">This contact is on an older CarrierPony. Ask them to update to version 4.0 or later, then pair again.</string>
+    <string name="pair_needs_4_0_note">The other person needs CarrierPony 4.0 or later to use this code.</string>
+    <string name="pair_add_by_key">Add by public key</string>
+    <string name="pair_add_by_key_title">Add by Public Key</string>
+    <string name="pair_key_intro">Paste the other person\'s CarrierPony public key, or open it from a file. They get a request to add you back.</string>
+    <string name="pair_key_needs_4_0_note">The other person needs CarrierPony 4.0 or later to see your request.</string>
+    <string name="pair_key_open_file">Open a file</string>
+    <string name="pair_key_pick_app">Pick from a key app</string>
+    <string name="pair_key_pgpony_note">Picking from PGPony needs PGPony 4.8.1 or later.</string>
+    <string name="pair_key_err_key_app">Couldn\'t get a key from %1$s.</string>
+    <string name="pair_key_add">Add contact</string>
+    <string name="pair_key_err_secret">That is a private key. Never give a private key to anyone. Ask the other person for their public key.</string>
+    <string name="pair_key_err_not_key">That doesn\'t look like a public key.</string>
+    <string name="pair_key_err_unsupported">CarrierPony can\'t use this kind of key. Ask the other person for the public key from their CarrierPony app.</string>
+    <string name="pair_key_err_own">That is your own key.</string>
+    <string name="pair_key_err_already">%1$s is already in your contacts.</string>
+    <string name="pair_key_err_not_on_relay">Nobody with this key is on the relay you use. Check that they have set up CarrierPony with this key.</string>
+    <string name="pair_key_err_send">Couldn\'t send the request. Check your connection and try again.</string>
+    <string name="pair_key_err_file">Couldn\'t read that file.</string>
+    <string name="pair_sub_request_sent">Request sent. You can write to them now, and they\'ll see your messages once they accept. This contact is unverified until you compare the safety number.</string>
+    <string name="pair_requests_header">Contact requests</string>
+    <string name="pair_request_wants">%1$s wants to connect</string>
+    <string name="pair_request_fingerprint">Fingerprint ends in %1$s</string>
+    <string name="pair_request_explain">They added you by your public key. Accepting adds them as an unverified contact.</string>
+    <string name="pair_request_accept">Accept</string>
+    <string name="pair_request_decline">Decline</string>
+    <string name="inbox_contact_requests">Someone wants to connect. Tap to review.</string>
+    <string name="pair_copy_key">Copy my public key</string>
+    <string name="pair_share_key">Share my public key</string>
     <string name="pair_paired_with">Paired with %1$s</string>
     <string name="pair_name_contact">Name this contact</string>
     <string name="pair_name_hint">A private label only you see. You know who you just paired with, so give them a name.</string>
@@ -340,6 +396,9 @@
     <string name="settings_sub_scrubpony">Strip file metadata</string>
     <string name="settings_sub_vaultpony">Encrypted file vaults</string>
     <string name="settings_sub_passpony">Password manager</string>
+    <string name="settings_sub_tappony">NFC tags to webhooks</string>
+    <string name="settings_sub_hashpony">File checksums</string>
+    <string name="settings_sub_stegpony">Hide messages in photos</string>
     <string name="settings_pony_family">See the full pony family</string>
     <string name="settings_pony_family_sub">Every NorseHorse app in one place</string>
     <string name="settings_source_repo">CarrierPony on GitHub</string>
@@ -396,4 +455,43 @@
     <string name="chat_remove_sms_number">Remove SMS number</string>
     <string name="chat_sms_number">SMS number</string>
     <string name="chat_sms_number_body">Messages to this contact can also go over SMS to this number when the other paths are down. It is stored only on this device. Include the country code.</string>
+    <string name="chat_awaiting_pairing">%1$s hasn\'t finished pairing yet. Your messages will open on their side once their app checks in.</string>
+    <plurals name="inbox_held_messages">
+        <item quantity="one">%1$d message can\'t be opened yet. It is from someone who isn\'t in your contacts on this device. It opens by itself if you pair with them.</item>
+        <item quantity="other">%1$d messages can\'t be opened yet. They are from someone who isn\'t in your contacts on this device. They open by themselves if you pair with them.</item>
+    </plurals>
+
+    <!-- 3.3.0: Settings > Notifications -->
+    <string name="settings_notifications">Notifications</string>
+    <string name="notif_sub_fcm">Push through Google</string>
+    <string name="notif_sub_up">UnifiedPush through %1$s</string>
+    <string name="notif_sub_check">Checks for new messages every 15 minutes or so</string>
+    <string name="notif_heading_mode">How you\'re notified</string>
+    <string name="notif_mode_fcm">New messages arrive as a push through Google\'s Firebase Cloud Messaging. Google sees that something arrived, never who sent it or what it says.</string>
+    <string name="notif_mode_up">New messages arrive as a push through %1$s as soon as they\'re sent.</string>
+    <string name="notif_mode_pending">Waiting for %1$s to finish setting up. Until it does, CarrierPony checks for new messages in the background.</string>
+    <string name="notif_mode_check">While it\'s closed, CarrierPony checks for new messages about every 15 minutes. Android can stretch that to save battery, so a notification may come some time after the message.</string>
+    <string name="notif_heading_service">Push service</string>
+    <string name="notif_option_none">None, check in the background</string>
+    <string name="notif_none_installed">No UnifiedPush distributor is installed. Install one, such as Sunup or ntfy, to get notifications as messages arrive.</string>
+    <string name="notif_gateway_needed">Your relay can\'t send push notifications itself. Turn on Push notifications in Relay settings to use UnifiedPush with it. Until then, CarrierPony checks in the background.</string>
+    <string name="notif_privacy_up">The UnifiedPush server learns when this device gets a message, never who sent it or what it says. Running your own server keeps that with you.</string>
+    <string name="notif_system_settings">System notification settings</string>
+
+    <!-- 3.3.0: member and subscriber counts on the group / channel detail screen -->
+    <plurals name="group_members_count">
+        <item quantity="one">%d member</item>
+        <item quantity="other">%d members</item>
+    </plurals>
+    <plurals name="channel_subscribers_count">
+        <item quantity="one">%d subscriber</item>
+        <item quantity="other">%d subscribers</item>
+    </plurals>
+    <string name="settings_about">About</string>
+    <string name="settings_about_sub">Version and build</string>
+    <string name="about_version">Version</string>
+    <string name="about_build">Build</string>
+    <string name="about_build_foss">F-Droid and direct install</string>
+    <string name="about_build_play" translatable="false">Google Play</string>
+    <string name="about_version_value" translatable="false">%1$s (%2$d)</string>
 </resources>

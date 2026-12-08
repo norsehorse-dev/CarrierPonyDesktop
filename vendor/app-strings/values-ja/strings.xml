@@ -4,6 +4,8 @@
     <string name="lock_title">CarrierPony はロック中です</string>
     <string name="lock_body">指紋、顔、または端末の認証情報でロックを解除します。</string>
     <string name="lock_unlock">ロック解除</string>
+    <string name="lock_dropped_title">保存されませんでした</string>
+    <string name="lock_dropped_body">システムのダイアログが2分以上開いていたため、アプリロックがかかり、CarrierPony は選択した内容を使用しませんでした。保存や添付は行われていません。もう一度お試しください。</string>
     <string name="common_cancel">キャンセル</string>
     <string name="common_done">完了</string>
     <string name="common_back">戻る</string>
@@ -35,7 +37,7 @@
     <string name="inbox_unpair_q">この連絡先とのペアリングを解除しますか？</string>
     <string name="inbox_unpair_body">この端末から相手の鍵を削除します。再度ペアリングするまで、相手からの新しいメッセージは読めません。</string>
     <string name="inbox_unpair">ペアリング解除</string>
-    <string name="inbox_you_prefix">あなた: </string>
+    <string name="inbox_you_prefix">"あなた: "</string>
     <string name="inbox_no_messages">メッセージはまだありません</string>
     <string name="inbox_attachment_fallback">メッセージ</string>
     <string name="inbox_notifications_off">通知がオフのため、新着メッセージのお知らせは表示されません。</string>
@@ -63,8 +65,8 @@
     <string name="files_pick">ファイルを選択</string>
     <string name="files_sending">暗号化して送信中…</string>
     <string name="files_pair_first">ファイルを送るには、まず誰かとペアリングしてください。</string>
-    <string name="files_from">差出人 </string>
-    <string name="files_to">宛先 </string>
+    <string name="files_from">"差出人 "</string>
+    <string name="files_to">"宛先 "</string>
     <string name="settings_title">設定</string>
     <string name="settings_account">アカウント</string>
     <string name="settings_edit_profile">プロフィールを編集</string>
@@ -72,6 +74,17 @@
     <string name="settings_backup">アイデンティティをバックアップ</string>
     <string name="settings_restore">バックアップから復元</string>
     <string name="settings_import_key">鍵をインポート</string>
+    <string name="settings_this_account">このアカウント</string>
+    <string name="settings_edit_profile_hint">ペアリングやメッセージの相手に表示される名前です</string>
+    <string name="settings_pair_with_hint">対面、招待、公開鍵で連絡先を追加します</string>
+    <string name="settings_backup_hint">アイデンティティの暗号化コピーを保存します</string>
+    <string name="settings_restore_hint">バックアップからアイデンティティを復元します</string>
+    <string name="settings_import_key_hint">お持ちのOpenPGP鍵を使用します</string>
+    <string name="settings_app_lock_hint">指紋または顔でアプリのロックを解除します</string>
+    <string name="settings_send_feedback_hint">メールアプリが開きます</string>
+    <string name="settings_reset_onboarding_hint">初期設定をもう一度表示します。データは消去されません。</string>
+    <string name="settings_sign_out_hint">このアイデンティティとその鍵をこのデバイスから削除します</string>
+    <string name="settings_reset_app_hint">アイデンティティ、連絡先、メッセージ、ファイル、設定を消去します</string>
     <string name="settings_security">セキュリティ</string>
     <string name="settings_app_lock">アプリロック</string>
     <string name="settings_language">言語</string>
@@ -168,6 +181,35 @@
     <string name="pair_demo_needs_identity">先にアイデンティティを作成してから、もう一度デモコードをお試しください。</string>
     <string name="pair_couldnt_pair_invite">ペアリングできませんでした。招待と通信状態を確認してください。</string>
     <string name="pair_couldnt_pair">ペアリングできませんでした。通信状態を確認して、もう一度お試しください。</string>
+    <string name="pair_peer_needs_update">この連絡先は古いバージョンの CarrierPony を使っています。バージョン 4.0 以降へのアップデートを依頼してから、もう一度ペアリングしてください。</string>
+    <string name="pair_needs_4_0_note">このコードを使うには、相手に CarrierPony 4.0 以降が必要です。</string>
+    <string name="pair_add_by_key">公開鍵で追加</string>
+    <string name="pair_add_by_key_title">公開鍵で追加</string>
+    <string name="pair_key_intro">相手の CarrierPony 公開鍵を貼り付けるか、ファイルから開いてください。相手には、あなたを連絡先に追加するためのリクエストが届きます。</string>
+    <string name="pair_key_needs_4_0_note">相手があなたのリクエストを見るには、CarrierPony 4.0 以降が必要です。</string>
+    <string name="pair_key_open_file">ファイルを開く</string>
+    <string name="pair_key_pick_app">鍵管理アプリから選ぶ</string>
+    <string name="pair_key_pgpony_note">PGPony から選ぶには、PGPony 4.8.1 以降が必要です。</string>
+    <string name="pair_key_err_key_app">%1$s から鍵を取得できませんでした。</string>
+    <string name="pair_key_add">連絡先を追加</string>
+    <string name="pair_key_err_secret">これは秘密鍵です。秘密鍵は決して誰にも渡さないでください。相手に、相手の公開鍵を送ってもらってください。</string>
+    <string name="pair_key_err_not_key">公開鍵ではないようです。</string>
+    <string name="pair_key_err_unsupported">CarrierPony はこの種類の鍵を使用できません。相手の CarrierPony アプリにある公開鍵を、相手から受け取ってください。</string>
+    <string name="pair_key_err_own">これはあなた自身の鍵です。</string>
+    <string name="pair_key_err_already">%1$s はすでに連絡先に登録されています。</string>
+    <string name="pair_key_err_not_on_relay">お使いのリレーには、この鍵を持つ人がいません。相手がこの鍵で CarrierPony をセットアップしているか確認してください。</string>
+    <string name="pair_key_err_send">リクエストを送信できませんでした。通信状態を確認して、もう一度お試しください。</string>
+    <string name="pair_key_err_file">そのファイルを読み取れませんでした。</string>
+    <string name="pair_sub_request_sent">リクエストを送信しました。すぐにメッセージを送れます。相手が承諾すると、あなたのメッセージが相手に表示されます。セーフティナンバーを見比べるまで、この連絡先は未検証です。</string>
+    <string name="pair_requests_header">連絡先リクエスト</string>
+    <string name="pair_request_wants">%1$s がつながりを希望しています</string>
+    <string name="pair_request_fingerprint">フィンガープリントの末尾: %1$s</string>
+    <string name="pair_request_explain">相手はあなたの公開鍵を使ってあなたを追加しました。承諾すると、相手が未検証の連絡先として追加されます。</string>
+    <string name="pair_request_accept">承諾</string>
+    <string name="pair_request_decline">拒否</string>
+    <string name="inbox_contact_requests">誰かがつながりを希望しています。タップして確認してください。</string>
+    <string name="pair_copy_key">公開鍵をコピー</string>
+    <string name="pair_share_key">公開鍵を共有</string>
     <string name="pair_paired_with">%1$s とペアリングしました</string>
     <string name="pair_name_contact">この連絡先に名前を付ける</string>
     <string name="pair_name_hint">あなただけに見えるプライベートなラベルです。いまペアリングした相手が誰か分かっているうちに、名前を付けましょう。</string>
@@ -239,6 +281,17 @@
     <string name="inbox_delete_conversation">会話を削除</string>
     <string name="chat_delete_for_me">自分から削除</string>
     <string name="chat_delete_for_everyone">全員から削除</string>
+    <string name="chat_disappearing_title">消えるメッセージ</string>
+    <string name="chat_disappearing_body">この会話の新しいメッセージは、選んだ時間が過ぎると自動的に削除されます。既存のメッセージは元のタイマーのままです。</string>
+    <string name="chat_disappearing_off">オフ</string>
+    <string name="chat_disappearing_1h">1時間</string>
+    <string name="chat_disappearing_6h">6時間</string>
+    <string name="chat_disappearing_1d">1日</string>
+    <string name="chat_disappearing_1w">1週間</string>
+    <string name="chat_disappearing_4w">4週間</string>
+    <string name="chat_disappearing_active">消える: %1$s</string>
+    <string name="chat_disappearing_on">オン</string>
+    <string name="chat_attachment_too_large">%1$s はサイズが大きすぎるため送信できません。上限は %2$d MB です。</string>
     <string name="chat_clear_history">チャット履歴を消去</string>
     <string name="chat_clear_history_title">このチャットの履歴を消去しますか？</string>
     <string name="chat_clear_history_body">この端末上のこのチャットのすべてのメッセージを削除します。連絡先のペアリングは維持されます。</string>
@@ -270,6 +323,9 @@
     <string name="group_empty">まだメッセージはありません。グループに挨拶しましょう。</string>
     <string name="group_rename">グループ名を変更</string>
     <string name="group_add_members">メンバーを追加</string>
+    <string name="group_needs_update_title">先にアップデートが必要です</string>
+    <string name="group_needs_update_body">このグループには、4.0 の新しいアイデンティティを使っている人が含まれることになります。古いバージョンの CarrierPony では、このアイデンティティを認識できません。次の人にバージョン 4.0 以降へのアップデートを依頼してください: %1$s。すでにアップデート済みの場合は、相手がオンラインになった後でもう一度お試しください。</string>
+    <string name="channel_needs_update">このチャンネルの管理者は古いバージョンの CarrierPony を使っています。バージョン 4.0 以降へのアップデートを依頼してから、もう一度購読してください。</string>
     <string name="group_admin">管理者</string>
     <string name="group_remove">削除</string>
     <string name="group_add">追加</string>
@@ -323,6 +379,9 @@
     <string name="settings_sub_scrubpony">ファイルのメタデータを削除</string>
     <string name="settings_sub_vaultpony">暗号化ファイル保管庫</string>
     <string name="settings_sub_passpony">パスワードマネージャー</string>
+    <string name="settings_sub_tappony">NFCタグでWebhookを送信</string>
+    <string name="settings_sub_hashpony">ファイルのチェックサム</string>
+    <string name="settings_sub_stegpony">写真にメッセージを隠す</string>
     <string name="settings_pony_family">ポニーファミリー全体を見る</string>
     <string name="settings_pony_family_sub">すべての NorseHorse アプリを一か所に</string>
     <string name="settings_source_repo">GitHub の CarrierPony</string>
@@ -396,4 +455,37 @@
     <string name="settings_sealed_resync_sub">このアカウントの封印鍵を再生成し、連絡先と再同期します。あなたまたは連絡先が再インストールした後にメッセージが届かなくなった場合に使用します。</string>
     <string name="settings_sms_sub">相手の番号がわかっている場合、インターネットがないときのためにSMSで連絡先へ配信します。メッセージはサイレントなデータSMSに分割されます。通信事業者は、その番号にデータSMSが送られたことを把握し、通常のSMS料金がかかります。デフォルトはオフです。</string>
     <string name="settings_sms_toggle">SMS でも送信</string>
+    <string name="chat_awaiting_pairing">%1$s のペアリングはまだ完了していません。相手のアプリが接続すると、メッセージが開けるようになります。</string>
+    <plurals name="inbox_held_messages">
+        <item quantity="other">%1$d 件のメッセージはまだ開けません。この端末の連絡先に登録されていない相手から届いたものです。その相手とペアリングすると自動的に開きます。</item>
+    </plurals>
+
+    <!-- 3.3.0: Settings > Notifications, member and subscriber counts -->
+    <string name="settings_notifications">通知</string>
+    <string name="notif_sub_fcm">Google 経由のプッシュ</string>
+    <string name="notif_sub_up">%1$s 経由の UnifiedPush</string>
+    <string name="notif_sub_check">約15分ごとに新しいメッセージを確認</string>
+    <string name="notif_heading_mode">通知の受け取り方</string>
+    <string name="notif_mode_fcm">新しいメッセージは、Google の Firebase Cloud Messaging 経由のプッシュで届きます。Google には何かが届いたことは分かりますが、送信者や内容が知られることはありません。</string>
+    <string name="notif_mode_up">新しいメッセージは、送信されるとすぐに %1$s 経由のプッシュで届きます。</string>
+    <string name="notif_mode_pending">%1$s のセットアップが終わるのを待っています。終わるまでは、CarrierPony がバックグラウンドで新しいメッセージを確認します。</string>
+    <string name="notif_mode_check">アプリを閉じている間、CarrierPony は約15分ごとに新しいメッセージを確認します。Android がバッテリー節約のためにこの間隔を延ばすことがあるため、通知がメッセージより遅れて届く場合があります。</string>
+    <string name="notif_heading_service">プッシュサービス</string>
+    <string name="notif_option_none">なし（バックグラウンドで確認）</string>
+    <string name="notif_none_installed">UnifiedPush ディストリビューターがインストールされていません。メッセージが届いたときに通知を受け取るには、Sunup や ntfy などをインストールしてください。</string>
+    <string name="notif_gateway_needed">お使いのリレーは、自身ではプッシュ通知を送信できません。このリレーで UnifiedPush を使うには、「リレー」設定で「プッシュ通知」をオンにしてください。それまでは、CarrierPony がバックグラウンドで確認します。</string>
+    <string name="notif_privacy_up">UnifiedPush サーバーには、この端末にメッセージが届いたタイミングが分かりますが、送信者や内容が知られることはありません。自分でサーバーを運用すれば、その情報も手元に留まります。</string>
+    <string name="notif_system_settings">システムの通知設定</string>
+
+    <plurals name="group_members_count">
+        <item quantity="other">%d 人のメンバー</item>
+    </plurals>
+    <plurals name="channel_subscribers_count">
+        <item quantity="other">%d 人の購読者</item>
+    </plurals>
+    <string name="settings_about">アプリについて</string>
+    <string name="settings_about_sub">バージョンとビルド</string>
+    <string name="about_version">バージョン</string>
+    <string name="about_build">ビルド</string>
+    <string name="about_build_foss">F-Droid と直接インストール</string>
 </resources>

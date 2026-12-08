@@ -134,7 +134,7 @@ object CPMessenger {
             signature.encode(bcpgOut)
             bcpgOut.close()
             armored.close()
-            return out.toString(Charsets.UTF_8)
+            return String(out.toByteArray(), Charsets.UTF_8)
         } catch (e: CPCryptoError) {
             throw e
         } catch (e: Exception) {
@@ -167,6 +167,7 @@ object CPMessenger {
             // a producer whose issuer-keyID subpacket the strict lookup won't match
             // would otherwise fail to verify even though the signature is valid.
             val pub = ring.getPublicKey(signature.keyID) ?: ring.publicKey ?: return false
+            if (!CPKeyTrust.isBoundSigner(ring, pub)) return false
             signature.init(BcPGPContentVerifierBuilderProvider(), pub)
             signature.update(data)
             signature.verify()
@@ -196,10 +197,26 @@ object CPMessenger {
             val privateKey = unlockPrivateKey(signingKey, passphrase)
 
             val recipientRing = loadPublicRing(recipientKey)
-            val encryptionKey = findEncryptionKey(recipientRing)
-                ?: throw CPCryptoError.MalformedKey(
-                    "No encryption subkey for ${CPKeyInfo.bytesToHex(recipientRing.publicKey.fingerprint)}"
-                )
+            // A v6 identity's encryption subkey is ML-KEM-768 + X25519 (algorithm
+            // 35), which BouncyCastle does not know. When the recipient has one
+            // it is always used, so the post-quantum part is never left out.
+            val compositeKey = CPCompositeKeys.encryptionSubkey(recipientRing)
+            // The recipient is pinned by their primary key. A subkey that the
+            // primary has not signed is not theirs, whoever handed us the ring.
+            // No fallback to another subkey here: that would be a quiet downgrade.
+            if (compositeKey != null && !CPKeyTrust.isBound(recipientRing, compositeKey)) {
+                throw CPCryptoError.MalformedKey("Recipient's encryption subkey is not signed by their key")
+            }
+            val keyEncryption: org.bouncycastle.openpgp.operator.PGPKeyEncryptionMethodGenerator =
+                if (compositeKey != null) {
+                    CPCompositeMessage.PkeskGenerator(compositeKey)
+                } else {
+                    val classicalKey = findEncryptionKey(recipientRing)
+                        ?: throw CPCryptoError.MalformedKey(
+                            "No encryption subkey for ${CPKeyInfo.bytesToHex(recipientRing.publicKey.fingerprint)}"
+                        )
+                    BcPublicKeyKeyEncryptionMethodGenerator(classicalKey)
+                }
 
             // Container version by recipient key version: SEIPDv2 (AEAD/OCB)
             // only when the recipient is v6; SEIPDv1 + MDC for the v4 fleet.
@@ -217,7 +234,7 @@ object CPMessenger {
             }
 
             val encryptedGen = PGPEncryptedDataGenerator(configured)
-            encryptedGen.addMethod(BcPublicKeyKeyEncryptionMethodGenerator(encryptionKey))
+            encryptedGen.addMethod(keyEncryption)
 
             val out = ByteArrayOutputStream()
             val encryptedOut = encryptedGen.open(out, ByteArray(1 shl 16))
@@ -279,26 +296,10 @@ object CPMessenger {
     ): CPVerifiedMessage {
         try {
             val ring = loadSecretRing(secretKey)
-            val factory = BcPGPObjectFactory(PGPUtil.getDecoderStream(ByteArrayInputStream(message)))
-            val encryptedList = findEncryptedDataList(factory)
-                ?: throw CPCryptoError.DecryptionFailed("No encrypted data found in message")
-
-            // First PKESK we hold the key for.
-            var encryptedData: PGPPublicKeyEncryptedData? = null
-            var privateKey: PGPPrivateKey? = null
-            for (obj in encryptedList.encryptedDataObjects) {
-                if (obj !is PGPPublicKeyEncryptedData) continue
-                val candidate = ring.getSecretKey(obj.keyID) ?: continue
-                privateKey = unlockPrivateKey(candidate, passphrase)
-                encryptedData = obj
-                break
-            }
-            if (encryptedData == null || privateKey == null) {
-                throw CPCryptoError.DecryptionFailed("No matching decryption key found")
-            }
-
-            val clearStream = encryptedData.getDataStream(BcPublicKeyDataDecryptorFactory(privateKey))
-            val contents = readSignedContents(BcPGPObjectFactory(clearStream))
+            val opened = openEnvelope(message, ring, passphrase)
+            val encryptedData = opened.integrity
+            val clearStream = opened.stream
+            val contents = readSignedContents(clearStream)
 
             // INTEGRITY GATE — after the plaintext stream is fully consumed.
             // Legacy unprotected packets are rejected outright; SEIPDv1's MDC
@@ -327,6 +328,9 @@ object CPMessenger {
             val senderRing = loadPublicRing(senderKeyData)
             val verificationKey = senderRing.getPublicKey(signature.keyID)
                 ?: throw CPCryptoError.NoValidSignature("Sender key does not contain the signing key")
+            if (!CPKeyTrust.isBoundSigner(senderRing, verificationKey)) {
+                throw CPCryptoError.NoValidSignature("Signing key is not bound to the sender's key")
+            }
 
             signature.init(BcPGPContentVerifierBuilderProvider(), verificationKey)
             signature.update(contents.literal)
@@ -334,7 +338,10 @@ object CPMessenger {
                 throw CPCryptoError.NoValidSignature("Signature verification failed")
             }
 
-            return CPVerifiedMessage(claimedFingerprint, contents.literal)
+            // The sender is the identity, named by its primary key, also when a
+            // signing subkey made the signature (an imported v6 key). For a key
+            // that signs with its primary the two are the same.
+            return CPVerifiedMessage(CPKeyInfo.bytesToHex(senderRing.publicKey.fingerprint), contents.literal)
         } catch (e: CPCryptoError) {
             throw e
         } catch (e: Exception) {
@@ -362,25 +369,10 @@ object CPMessenger {
     ): ByteArray {
         try {
             val ring = loadSecretRing(secretKey)
-            val factory = BcPGPObjectFactory(PGPUtil.getDecoderStream(ByteArrayInputStream(message)))
-            val encryptedList = findEncryptedDataList(factory)
-                ?: throw CPCryptoError.DecryptionFailed("No encrypted data found in message")
-
-            var encryptedData: PGPPublicKeyEncryptedData? = null
-            var privateKey: PGPPrivateKey? = null
-            for (obj in encryptedList.encryptedDataObjects) {
-                if (obj !is PGPPublicKeyEncryptedData) continue
-                val candidate = ring.getSecretKey(obj.keyID) ?: continue
-                privateKey = unlockPrivateKey(candidate, passphrase)
-                encryptedData = obj
-                break
-            }
-            if (encryptedData == null || privateKey == null) {
-                throw CPCryptoError.DecryptionFailed("No matching decryption key found")
-            }
-
-            val clearStream = encryptedData.getDataStream(BcPublicKeyDataDecryptorFactory(privateKey))
-            val contents = readSignedContents(BcPGPObjectFactory(clearStream))
+            val opened = openEnvelope(message, ring, passphrase)
+            val encryptedData = opened.integrity
+            val clearStream = opened.stream
+            val contents = readSignedContents(clearStream)
 
             val isProtected = encryptedData.isIntegrityProtected
             val intact = isProtected && try {
@@ -403,54 +395,122 @@ object CPMessenger {
         }
     }
 
+    // ── Opening the envelope ───────────────────────────────────────────
+
+    private class OpenedEnvelope(val stream: java.io.InputStream, val integrity: org.bouncycastle.openpgp.PGPEncryptedData)
+
+    /**
+     * Recover the plaintext packet stream of [message] with the identity's
+     * encryption key. A message addressed to an ML-KEM-768 + X25519 subkey
+     * (algorithm 35) is opened by CPCompositeMessage, because BouncyCastle's
+     * reader throws on that session-key packet; everything else goes through
+     * BouncyCastle as before.
+     */
+    private fun openEnvelope(message: ByteArray, ring: PGPSecretKeyRing, passphrase: String?): OpenedEnvelope {
+        CPCompositeMessage.open(message, ring, passphrase)?.let { return OpenedEnvelope(it.stream, it.integrity) }
+
+        val factory = BcPGPObjectFactory(PGPUtil.getDecoderStream(ByteArrayInputStream(message)))
+        val encryptedList = findEncryptedDataList(factory)
+            ?: throw CPCryptoError.DecryptionFailed("No encrypted data found in message")
+
+        // First PKESK we hold the key for.
+        for (obj in encryptedList.encryptedDataObjects) {
+            if (obj !is PGPPublicKeyEncryptedData) continue
+            val candidate = ring.getSecretKey(obj.keyID) ?: continue
+            val privateKey = unlockPrivateKey(candidate, passphrase)
+            return OpenedEnvelope(obj.getDataStream(BcPublicKeyDataDecryptorFactory(privateKey)), obj)
+        }
+        throw CPCryptoError.DecryptionFailed("No matching decryption key found")
+    }
+
     // ── Inner-packet walk ──────────────────────────────────────────────
 
     private class SignedContents(val literal: ByteArray, val signature: PGPSignature?)
 
+    /** The most a message's trailing signature packets may take. One signature is about 120 octets. */
+    private const val MAX_TRAILING_SIGNATURE_BYTES = 1 shl 16
+
     /**
      * Walk the decrypted packet sequence: an optional compression layer
-     * (recursed into — iOS or other producers may compress even though this
-     * core never does), an optional one-pass-signature list, the literal
-     * data, and the trailing signature list. Verification always uses the
-     * trailing signature, so both OPS and sig-sandwich layouts verify.
+     * (recursed into, since iOS or other producers may compress even though
+     * this core never does), an optional one-pass-signature list, the literal
+     * data, and the trailing signature.
+     *
+     * BouncyCastle reads everything up to and including the literal data. What
+     * follows it, the trailing signature, is read here as raw octets and passed
+     * through CPSignatureRepair before BouncyCastle parses it, because an older
+     * iOS build mislabels about one signature in 128 and BouncyCastle cannot
+     * read those as written. Every stream is then read to its end, so the
+     * integrity check that follows has seen the whole message; an error while
+     * reading is never swallowed.
+     *
+     * A signature placed before the literal data is used only when there is no
+     * trailing one.
      */
-    private fun readSignedContents(factory: BcPGPObjectFactory): SignedContents {
-        var currentFactory = factory
+    private fun readSignedContents(clearStream: java.io.InputStream): SignedContents {
+        val streams = mutableListOf(clearStream)
+        var factory = BcPGPObjectFactory(clearStream)
         var literal: ByteArray? = null
-        var signature: PGPSignature? = null
+        var leadingSignature: PGPSignature? = null
 
-        var obj = currentFactory.nextObject()
-        while (obj != null) {
+        while (literal == null) {
+            val obj = factory.nextObject() ?: break
             when (obj) {
                 is PGPCompressedData -> {
-                    currentFactory = BcPGPObjectFactory(obj.dataStream)
+                    val inner = obj.dataStream
+                    streams.add(inner)
+                    factory = BcPGPObjectFactory(inner)
                 }
                 is PGPOnePassSignatureList -> {
                     // Noted and skipped: the trailing signature carries
                     // everything verification needs.
                 }
+                is PGPSignatureList -> {
+                    if (!obj.isEmpty) leadingSignature = obj[0]
+                }
                 is PGPLiteralData -> {
                     literal = obj.inputStream.readBytes()
                 }
-                is PGPSignatureList -> {
-                    if (!obj.isEmpty) signature = obj[0]
-                }
             }
-            obj = currentFactory.nextObject()
         }
-
         val bytes = literal ?: throw CPCryptoError.DecryptionFailed("No literal data found")
-        return SignedContents(bytes, signature)
+
+        // The rest of the innermost stream is the trailing signature.
+        val rest = readToEnd(streams.last(), MAX_TRAILING_SIGNATURE_BYTES)
+        // Finish any outer stream too.
+        for (index in streams.size - 2 downTo 0) readToEnd(streams[index], MAX_TRAILING_SIGNATURE_BYTES)
+
+        val trailingSignature = if (rest.isEmpty()) null else try {
+            val list = BcPGPObjectFactory(CPSignatureRepair.normalize(rest)).nextObject() as? PGPSignatureList
+            if (list == null || list.isEmpty) null else list[0]
+        } catch (e: Exception) {
+            null
+        }
+        return SignedContents(bytes, trailingSignature ?: leadingSignature)
+    }
+
+    /** Read [stream] to its end. More than [limit] octets is not a message this core produces. */
+    private fun readToEnd(stream: java.io.InputStream, limit: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(4096)
+        while (true) {
+            val n = stream.read(buffer)
+            if (n < 0) break
+            out.write(buffer, 0, n)
+            if (out.size() > limit) throw CPCryptoError.DecryptionFailed("Unexpected data after the message")
+        }
+        return out.toByteArray()
     }
 
     // ── Key loading and selection ──────────────────────────────────────
 
+    // Both loaders pass the key through CPSignatureRepair first, so a self
+    // signature or subkey binding that an older iOS build mislabelled reads
+    // correctly here and everywhere downstream.
+
     internal fun loadSecretRing(secretKey: ByteArray): PGPSecretKeyRing {
         return try {
-            PGPSecretKeyRing(
-                PGPUtil.getDecoderStream(ByteArrayInputStream(secretKey)),
-                BcKeyFingerprintCalculator()
-            )
+            PGPSecretKeyRing(ByteArrayInputStream(binaryKey(secretKey)), BcKeyFingerprintCalculator())
         } catch (e: Exception) {
             throw CPCryptoError.MalformedKey("Secret key did not parse: ${e.message}")
         }
@@ -458,14 +518,15 @@ object CPMessenger {
 
     internal fun loadPublicRing(publicKey: ByteArray): PGPPublicKeyRing {
         return try {
-            PGPPublicKeyRing(
-                PGPUtil.getDecoderStream(ByteArrayInputStream(publicKey)),
-                BcKeyFingerprintCalculator()
-            )
+            PGPPublicKeyRing(ByteArrayInputStream(binaryKey(publicKey)), BcKeyFingerprintCalculator())
         } catch (e: Exception) {
             throw CPCryptoError.MalformedKey("Public key did not parse: ${e.message}")
         }
     }
+
+    /** Key material, armored or binary, as binary packets with mislabelled signatures repaired. */
+    private fun binaryKey(keyData: ByteArray): ByteArray =
+        CPSignatureRepair.normalize(PGPUtil.getDecoderStream(ByteArrayInputStream(keyData)).readBytes())
 
     /**
      * The signing key of an identity: prefer a signing-capable subkey (the
@@ -487,12 +548,17 @@ object CPMessenger {
     }
 
     /** The recipient's encryption key: prefer an encryption subkey, else an
-     *  encryption-capable primary. Mirrors PGPony Android's selection. */
+     *  encryption-capable primary. A subkey counts only when the primary key
+     *  has signed its binding (CPKeyTrust), so a subkey slipped into the ring
+     *  by whoever delivered it is never chosen. */
     internal fun findEncryptionKey(ring: PGPPublicKeyRing): PGPPublicKey? {
         var primaryCandidate: PGPPublicKey? = null
         for (key in ring.publicKeys) {
             if (!key.isEncryptionKey) continue
-            if (!key.isMasterKey) return key
+            if (!key.isMasterKey) {
+                if (CPKeyTrust.isBound(ring, key)) return key
+                continue
+            }
             if (primaryCandidate == null) primaryCandidate = key
         }
         return primaryCandidate
@@ -526,6 +592,36 @@ object CPMessenger {
      * cannot be passphrase-related.
      */
     private fun unlockPrivateKey(secretKey: PGPSecretKey, passphrase: String?): PGPPrivateKey {
+        // Unlocking a protected key runs its passphrase KDF. That ran for every
+        // message opened and every relay login signed, and the relay is polled
+        // every few seconds, so the unlocked key is kept for the process. What
+        // is held is no more than the passphrase the app already holds would
+        // give. An unprotected key costs nothing to read and is not kept.
+        val cacheKey = if (secretKey.s2KUsage.toInt() != 0) unlockedKeyName(secretKey, passphrase) else null
+        if (cacheKey != null) unlockedKeys[cacheKey]?.let { return it }
+        val unlocked = extractPrivateKey(secretKey, passphrase)
+        if (cacheKey != null) unlockedKeys[cacheKey] = unlocked
+        return unlocked
+    }
+
+    private val unlockedKeys = java.util.concurrent.ConcurrentHashMap<String, PGPPrivateKey>()
+
+    /** Drop every unlocked private key held in memory. The app calls this when
+     *  it locks, next to CPCompositeKeys.forgetUnlocked(). */
+    fun forgetUnlocked() {
+        unlockedKeys.clear()
+    }
+
+    /** Names one key under one passphrase, so a changed passphrase never finds
+     *  a key unlocked under the old one. */
+    private fun unlockedKeyName(secretKey: PGPSecretKey, passphrase: String?): String {
+        val hex = { bytes: ByteArray -> bytes.joinToString("") { "%02x".format(it) } }
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest((passphrase ?: "").toByteArray(Charsets.UTF_8))
+        return hex(secretKey.publicKey.fingerprint) + ":" + hex(digest)
+    }
+
+    private fun extractPrivateKey(secretKey: PGPSecretKey, passphrase: String?): PGPPrivateKey {
         return try {
             secretKey.extractPrivateKey(
                 BcPBESecretKeyDecryptorBuilder(BcPGPDigestCalculatorProvider())
